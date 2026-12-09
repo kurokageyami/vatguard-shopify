@@ -27,8 +27,8 @@ Selling B2B across the European Union? Under EU Reverse Charge rules, you must v
 - **Live EU VIES Validation:** Validates VAT IDs across all 27 EU member states directly against the official European Commission VIES REST API.
 - **Automatic Cross-Border Reverse Charge:** Distinguishes domestic vs. cross-border EU B2B orders based on your store's home country, tagging verified customers and setting `tax_exempt` automatically.
 - **Audit-Ready Proof on Every Order:** Saves the validated VAT ID, VIES status, and official VIES Consultation Number directly in cart attributes and your dashboard audit log.
-- **1-Click CSV Export for Accountants (Steuerberater):** Download a clean UTF-8 CSV audit report containing timestamps, VAT IDs, company names, addresses, and VIES Consultation Numbers.
-- **Zero Theme Code Edits:** Installs cleanly as a Shopify Theme App Extension block — no theme file modifications, zero bloat.
+- **1-Click CSV Export & Reverse Charge PDF Certificates:** Download a clean UTF-8 CSV audit report OR an official A4 **Reverse Charge & VIES Proof PDF** (with statutory DE/EN legal clauses per § 6a UStG & EU Directive 2006/112/EC) for every validated B2B order.
+- **Multilingual Zero-Code Cart Widget (DE / EN / FR / NL):** Installs cleanly as a Shopify Theme App Extension block with automatic store locale detection — no theme file modifications, zero bloat.
 
 ## Key Benefits (Bullet Points)
 1. **Official EU VIES API:** Real-time validation across all 27 EU countries (including Greece `EL`/`GR` normalization).

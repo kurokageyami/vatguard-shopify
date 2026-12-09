@@ -37,10 +37,14 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode, billingStat
         <td>${escapeHtml(c.company_name || '—')}</td>
         <td><code>${escapeHtml(c.consultation_number || '—')}</code></td>
         <td class="muted">${escapeHtml(c.created_at)}</td>
+        <td style="white-space:nowrap;">
+          <a class="btn btn-secondary" style="padding:4px 8px;font-size:12px;" href="/api/checks/${encodeURIComponent(c.id)}/certificate.pdf?shop=${encodeURIComponent(shop.shop)}">PDF</a>
+          <a class="btn btn-secondary" style="padding:4px 8px;font-size:12px;" href="/api/checks/${encodeURIComponent(c.id)}/invoice?shop=${encodeURIComponent(shop.shop)}" target="_blank" rel="noopener">View</a>
+        </td>
       </tr>`
         )
         .join('')
-    : `<tr><td colspan="6" class="empty">No VAT validations yet. Test any EU VAT ID above to see live VIES logging in action.</td></tr>`;
+    : `<tr><td colspan="7" class="empty">No VAT validations yet. Test any EU VAT ID above to see live VIES logging in action.</td></tr>`;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -189,6 +193,12 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode, billingStat
           <label for="requesterVat">Your Store VAT ID (optional, returns VIES Consultation Number)</label>
           <input id="requesterVat" type="text" value="${escapeHtml(shop.requester_vat_id)}" placeholder="e.g. DE123456789" />
 
+          <label for="sellerName">Seller Company Name (shown on Reverse Charge PDF)</label>
+          <input id="sellerName" type="text" value="${escapeHtml(shop.seller_name || '')}" placeholder="e.g. Muster GmbH" />
+
+          <label for="sellerAddress">Seller Business Address (shown on Reverse Charge PDF)</label>
+          <input id="sellerAddress" type="text" value="${escapeHtml(shop.seller_address || '')}" placeholder="e.g. Musterstraße 1, 10115 Berlin, Germany" />
+
           <label for="widgetHeading">Cart Widget Heading</label>
           <input id="widgetHeading" type="text" value="${escapeHtml(shop.widget_heading)}" />
 
@@ -222,6 +232,7 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode, billingStat
               <th>Company</th>
               <th>Consultation #</th>
               <th>Date (UTC)</th>
+              <th>Proof PDF</th>
             </tr>
           </thead>
           <tbody id="checksBody">${rowsHtml}</tbody>
@@ -279,7 +290,27 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode, billingStat
       tdDate.className = 'muted';
       tdDate.textContent = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
-      tr.append(tdVat, tdStatus, tdRule, tdCompany, tdConsult, tdDate);
+      const tdActions = document.createElement('td');
+      tdActions.style.whiteSpace = 'nowrap';
+      if (data.checkId) {
+        const pdfLink = document.createElement('a');
+        pdfLink.className = 'btn btn-secondary';
+        pdfLink.style.cssText = 'padding:4px 8px;font-size:12px;margin-right:4px;';
+        pdfLink.href = '/api/checks/' + encodeURIComponent(data.checkId) + '/certificate.pdf?shop=' + encodeURIComponent(SHOP);
+        pdfLink.textContent = 'PDF';
+
+        const viewLink = document.createElement('a');
+        viewLink.className = 'btn btn-secondary';
+        viewLink.style.cssText = 'padding:4px 8px;font-size:12px;';
+        viewLink.href = '/api/checks/' + encodeURIComponent(data.checkId) + '/invoice?shop=' + encodeURIComponent(SHOP);
+        viewLink.target = '_blank';
+        viewLink.rel = 'noopener';
+        viewLink.textContent = 'View';
+
+        tdActions.append(pdfLink, viewLink);
+      }
+
+      tr.append(tdVat, tdStatus, tdRule, tdCompany, tdConsult, tdDate, tdActions);
       tbody.prepend(tr);
     }
 
@@ -351,6 +382,8 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode, billingStat
           shop: SHOP,
           store_country: document.getElementById('storeCountry').value,
           requester_vat_id: document.getElementById('requesterVat').value,
+          seller_name: document.getElementById('sellerName').value,
+          seller_address: document.getElementById('sellerAddress').value,
           widget_heading: document.getElementById('widgetHeading').value,
           auto_tax_exempt: document.getElementById('autoExempt').checked
         })

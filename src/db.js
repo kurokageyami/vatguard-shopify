@@ -155,6 +155,8 @@ export async function initDatabase(options = {}) {
       token_expires_at INTEGER NOT NULL DEFAULT 0,
       store_country TEXT NOT NULL DEFAULT 'DE',
       requester_vat_id TEXT NOT NULL DEFAULT '',
+      seller_name TEXT NOT NULL DEFAULT '',
+      seller_address TEXT NOT NULL DEFAULT '',
       plan TEXT NOT NULL DEFAULT 'free',
       auto_tax_exempt INTEGER NOT NULL DEFAULT 1,
       widget_heading TEXT NOT NULL DEFAULT 'EU Business Customer? Enter VAT ID',
@@ -191,6 +193,12 @@ export async function initDatabase(options = {}) {
   if (!cols.includes('token_expires_at')) {
     await db.exec('ALTER TABLE shops ADD COLUMN token_expires_at INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!cols.includes('seller_name')) {
+    await db.exec("ALTER TABLE shops ADD COLUMN seller_name TEXT NOT NULL DEFAULT '';");
+  }
+  if (!cols.includes('seller_address')) {
+    await db.exec("ALTER TABLE shops ADD COLUMN seller_address TEXT NOT NULL DEFAULT '';");
+  }
 
   return db;
 }
@@ -216,6 +224,8 @@ export async function updateShopSettings(db, shopDomain, updates) {
         : Number(shop.token_expires_at || 0),
     store_country: (updates.store_country ?? shop.store_country).toUpperCase().slice(0, 2),
     requester_vat_id: String(updates.requester_vat_id ?? shop.requester_vat_id).trim().toUpperCase(),
+    seller_name: String(updates.seller_name ?? shop.seller_name ?? '').trim().slice(0, 120),
+    seller_address: String(updates.seller_address ?? shop.seller_address ?? '').trim().slice(0, 200),
     plan: updates.plan === 'pro' ? 'pro' : updates.plan === 'free' ? 'free' : shop.plan,
     auto_tax_exempt:
       typeof updates.auto_tax_exempt === 'boolean'
@@ -235,6 +245,8 @@ export async function updateShopSettings(db, shopDomain, updates) {
         token_expires_at = ?,
         store_country = ?,
         requester_vat_id = ?,
+        seller_name = ?,
+        seller_address = ?,
         plan = ?,
         auto_tax_exempt = ?,
         widget_heading = ?,
@@ -248,6 +260,8 @@ export async function updateShopSettings(db, shopDomain, updates) {
       next.token_expires_at,
       next.store_country,
       next.requester_vat_id,
+      next.seller_name,
+      next.seller_address,
       next.plan,
       next.auto_tax_exempt,
       next.widget_heading,
@@ -325,6 +339,17 @@ export async function listVatChecks(db, shopDomain, limit = 100) {
       LIMIT ?
     `,
     [String(shopDomain || '').trim().toLowerCase(), safeLimit]
+  );
+}
+
+export async function getVatCheckById(db, shopDomain, id) {
+  const numId = Number(id);
+  if (!Number.isInteger(numId) || numId <= 0) return null;
+  return (
+    (await db.get('SELECT * FROM vat_checks WHERE id = ? AND shop = ?', [
+      numId,
+      String(shopDomain || '').trim().toLowerCase(),
+    ])) || null
   );
 }
 

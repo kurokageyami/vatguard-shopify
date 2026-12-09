@@ -205,6 +205,22 @@ test('End-to-end HTTP server: dashboard, validate, CSV export, and GDPR shop/red
     const csvText = await csvRes.text();
     assert.ok(csvText.includes('NL123456789B01'));
 
+    // Official Reverse Charge PDF certificate & printable HTML invoice
+    assert.ok(valData.checkId > 0);
+    const pdfRes = await fetch(`${base}/api/checks/${valData.checkId}/certificate.pdf?shop=berlin-shop.myshopify.com`);
+    assert.equal(pdfRes.status, 200);
+    assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
+    const pdfText = Buffer.from(await pdfRes.arrayBuffer()).toString('utf8');
+    assert.ok(pdfText.startsWith('%PDF-1.4'));
+    assert.ok(pdfText.includes('NL123456789B01'));
+    assert.ok(pdfText.includes('Reverse Charge'));
+
+    const invRes = await fetch(`${base}/api/checks/${valData.checkId}/invoice?shop=berlin-shop.myshopify.com`);
+    assert.equal(invRes.status, 200);
+    const invHtml = await invRes.text();
+    assert.ok(invHtml.includes('NL123456789B01'));
+    assert.ok(invHtml.includes('Reverse Charge'));
+
     // GDPR shop/redact deletes all shop records
     const payload = Buffer.from(JSON.stringify({ shop_domain: 'berlin-shop.myshopify.com' }), 'utf8');
     const hmac = crypto.createHmac('sha256', secret).update(payload).digest('base64');

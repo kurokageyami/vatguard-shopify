@@ -10,6 +10,7 @@ import {
   canPerformCheck,
   recordVatCheck,
   listVatChecks,
+  getVatCheckById,
   exportVatChecksCsv,
   redactCustomerData,
   redactShopData,
@@ -28,6 +29,7 @@ import {
   applyCustomerTaxExempt,
 } from './shopify.js';
 import { renderDashboardHtml, renderPrivacyHtml } from './dashboard.js';
+import { buildReverseChargePdf, renderReverseChargeInvoiceHtml } from './invoice.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_ASSETS_DIR = path.resolve(__dirname, '../extensions/vat-cart-widget/assets');
@@ -308,8 +310,9 @@ export async function createAppServer(config = {}) {
       mode: viesMode,
     });
 
+    let savedCheck = null;
     if (result.formatValid && !result.viesUnavailable) {
-      await recordVatCheck(db, shop.shop, {
+      savedCheck = await recordVatCheck(db, shop.shop, {
         ...result,
         customerEmail: body.customerEmail || '',
         orderId: body.orderId || '',
@@ -341,6 +344,7 @@ export async function createAppServer(config = {}) {
       status: 200,
       payload: {
         ...result,
+        checkId: savedCheck?.id || null,
         usage: await canPerformCheck(db, shop.shop),
       },
     };
@@ -539,6 +543,37 @@ export async function createAppServer(config = {}) {
           'Content-Length': Buffer.byteLength(csv),
         });
         return res.end(csv);
+      }
+
+      // Admin API: Download official Reverse Charge VIES Proof PDF (A4)
+      const pdfMatch = method === 'GET' && pathname.match(/^\/api\/checks\/(\d+)\/certificate\.pdf$/);
+      if (pdfMatch) {
+        const shopDomain = url.searchParams.get('shop') || defaultDemoShop;
+        const shop = await getOrCreateShop(db, shopDomain);
+        const check = await getVatCheckById(db, shop.shop, pdfMatch[1]);
+        if (!check) {
+          return sendJson(res, 404, { error: 'VAT check record not found.' });
+        }
+        const pdfBuffer = buildReverseChargePdf({ shop, check });
+        const safeVat = String(check.vat_id || check.id).replace(/[^a-z0-9_-]/gi, '');
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="vatguard-proof-${safeVat}-VG${check.id}.pdf"`,
+          'Content-Length': pdfBuffer.length,
+        });
+        return res.end(pdfBuffer);
+      }
+
+      // Admin API: Printable Reverse Charge Proof & Invoice HTML view
+      const invMatch = method === 'GET' && pathname.match(/^\/api\/checks\/(\d+)\/invoice$/);
+      if (invMatch) {
+        const shopDomain = url.searchParams.get('shop') || defaultDemoShop;
+        const shop = await getOrCreateShop(db, shopDomain);
+        const check = await getVatCheckById(db, shop.shop, invMatch[1]);
+        if (!check) {
+          return sendJson(res, 404, { error: 'VAT check record not found.' });
+        }
+        return sendHtml(res, 200, renderReverseChargeInvoiceHtml({ shop, check }));
       }
 
       // Admin API: Upgrade to Pro ($14.99/mo via Shopify Billing API)
