@@ -63,9 +63,12 @@ async function readJsonBody(req) {
   return JSON.parse(raw.toString('utf8'));
 }
 
-export function createAppServer(config = {}) {
-  const dbPath = config.dbPath || process.env.DB_PATH || './data/vatguard.sqlite';
-  const db = initDatabase(dbPath);
+export async function createAppServer(config = {}) {
+  const db = await initDatabase({
+    dbPath: config.dbPath || process.env.DB_PATH || './data/vatguard.sqlite',
+    tursoUrl: config.tursoUrl,
+    tursoAuthToken: config.tursoAuthToken,
+  });
 
   const appUrl = (config.appUrl || process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '');
   const apiKey = config.apiKey ?? process.env.SHOPIFY_API_KEY ?? '';
@@ -100,7 +103,7 @@ export function createAppServer(config = {}) {
       const nextExpiresAt = refreshed.expires_in
         ? Math.floor(Date.now() / 1000) + Number(refreshed.expires_in)
         : 0;
-      updateShopSettings(db, shop.shop, {
+      await updateShopSettings(db, shop.shop, {
         access_token: refreshed.access_token || shop.access_token,
         refresh_token: refreshed.refresh_token || shop.refresh_token,
         token_expires_at: nextExpiresAt,
@@ -111,8 +114,8 @@ export function createAppServer(config = {}) {
   }
 
   async function handleValidate(shopDomain, body, isProxy = false) {
-    const shop = getOrCreateShop(db, shopDomain);
-    const usage = canPerformCheck(db, shop.shop);
+    const shop = await getOrCreateShop(db, shopDomain);
+    const usage = await canPerformCheck(db, shop.shop);
 
     if (!usage.allowed) {
       return {
@@ -132,7 +135,7 @@ export function createAppServer(config = {}) {
     });
 
     if (result.formatValid && !result.viesUnavailable) {
-      recordVatCheck(db, shop.shop, {
+      await recordVatCheck(db, shop.shop, {
         ...result,
         customerEmail: body.customerEmail || '',
         orderId: body.orderId || '',
@@ -164,7 +167,7 @@ export function createAppServer(config = {}) {
       status: 200,
       payload: {
         ...result,
-        usage: canPerformCheck(db, shop.shop),
+        usage: await canPerformCheck(db, shop.shop),
       },
     };
   }
@@ -177,7 +180,7 @@ export function createAppServer(config = {}) {
 
       // Health check
       if (method === 'GET' && pathname === '/health') {
-        return sendJson(res, 200, { ok: true, service: 'vatguard-shopify', viesMode });
+        return sendJson(res, 200, { ok: true, service: 'vatguard-shopify', viesMode, dbBackend: db.backend });
       }
 
       // Mandatory Privacy Policy page for Shopify App Store
@@ -189,7 +192,7 @@ export function createAppServer(config = {}) {
       if (method === 'GET' && pathname === '/') {
         const explicitShop = url.searchParams.get('shop');
         const shopParam = explicitShop || defaultDemoShop;
-        const shop = getOrCreateShop(db, shopParam);
+        const shop = await getOrCreateShop(db, shopParam);
 
         // When launched from Shopify without a stored Admin API token, start OAuth automatically
         if (
@@ -207,8 +210,8 @@ export function createAppServer(config = {}) {
           return res.end();
         }
 
-        const usage = canPerformCheck(db, shop.shop);
-        const checks = listVatChecks(db, shop.shop, 50);
+        const usage = await canPerformCheck(db, shop.shop);
+        const checks = await listVatChecks(db, shop.shop, 50);
         const extraHeaders = isValidShopDomain(shop.shop)
           ? { 'Content-Security-Policy': `frame-ancestors https://${shop.shop} https://admin.shopify.com;` }
           : {};
@@ -258,7 +261,7 @@ export function createAppServer(config = {}) {
         const tokenExpiresAt = tokenData.expires_in
           ? Math.floor(Date.now() / 1000) + Number(tokenData.expires_in)
           : 0;
-        updateShopSettings(db, shop, {
+        await updateShopSettings(db, shop, {
           access_token: tokenData.access_token,
           refresh_token: tokenData.refresh_token || '',
           token_expires_at: tokenExpiresAt,
@@ -270,7 +273,7 @@ export function createAppServer(config = {}) {
       // Billing callback after merchant approves or declines subscription
       if (method === 'GET' && pathname === '/billing/callback') {
         const shopDomain = url.searchParams.get('shop') || defaultDemoShop;
-        const shop = getOrCreateShop(db, shopDomain);
+        const shop = await getOrCreateShop(db, shopDomain);
         let active = true;
         if (shop.access_token) {
           const accessToken = await getValidAccessToken(shop);
@@ -279,7 +282,7 @@ export function createAppServer(config = {}) {
             accessToken,
           });
         }
-        updateShopSettings(db, shop.shop, { plan: active ? 'pro' : 'free' });
+        await updateShopSettings(db, shop.shop, { plan: active ? 'pro' : 'free' });
         const suffix = active ? '&billing=active' : '&billing=declined';
         res.writeHead(302, { Location: `/?shop=${encodeURIComponent(shop.shop)}${suffix}` });
         return res.end();
@@ -308,7 +311,7 @@ export function createAppServer(config = {}) {
       if (method === 'POST' && pathname === '/api/settings') {
         const body = await readJsonBody(req);
         const shopDomain = body.shop || defaultDemoShop;
-        const updated = updateShopSettings(db, shopDomain, body);
+        const updated = await updateShopSettings(db, shopDomain, body);
         return sendJson(res, 200, { ok: true, shop: updated });
       }
 
@@ -316,15 +319,15 @@ export function createAppServer(config = {}) {
       if (method === 'GET' && pathname === '/api/checks') {
         const shopDomain = url.searchParams.get('shop') || defaultDemoShop;
         return sendJson(res, 200, {
-          checks: listVatChecks(db, shopDomain, 100),
-          usage: canPerformCheck(db, shopDomain),
+          checks: await listVatChecks(db, shopDomain, 100),
+          usage: await canPerformCheck(db, shopDomain),
         });
       }
 
       // Admin API: Export CSV for Steuerberater / Accountant
       if (method === 'GET' && pathname === '/api/checks.csv') {
         const shopDomain = url.searchParams.get('shop') || defaultDemoShop;
-        const csv = exportVatChecksCsv(db, shopDomain);
+        const csv = await exportVatChecksCsv(db, shopDomain);
         const filename = `vatguard-audit-${shopDomain.replace(/[^a-z0-9.-]/gi, '_')}.csv`;
         res.writeHead(200, {
           'Content-Type': 'text/csv; charset=utf-8',
@@ -337,10 +340,10 @@ export function createAppServer(config = {}) {
       // Admin API: Upgrade to Pro ($14.99/mo via Shopify Billing API)
       if (method === 'POST' && pathname === '/api/billing/upgrade') {
         const body = await readJsonBody(req);
-        const shop = getOrCreateShop(db, body.shop || defaultDemoShop);
+        const shop = await getOrCreateShop(db, body.shop || defaultDemoShop);
         if (!shop.access_token) {
           // Local demo mode: activate Pro directly for testing
-          updateShopSettings(db, shop.shop, { plan: 'pro' });
+          await updateShopSettings(db, shop.shop, { plan: 'pro' });
           return sendJson(res, 200, { upgraded: true, mode: 'demo' });
         }
         const accessToken = await getValidAccessToken(shop);
@@ -365,11 +368,16 @@ export function createAppServer(config = {}) {
         const shopDomain = payload.shop_domain || '';
 
         if (topic === 'customers/redact') {
-          redactCustomerData(db, shopDomain, payload.customer?.email || '');
+          await redactCustomerData(db, shopDomain, payload.customer?.email || '');
         } else if (topic === 'shop/redact') {
-          redactShopData(db, shopDomain);
+          await redactShopData(db, shopDomain);
         } else if (topic === 'app/uninstalled' && shopDomain) {
-          updateShopSettings(db, shopDomain, { access_token: '', plan: 'free' });
+          await updateShopSettings(db, shopDomain, {
+            access_token: '',
+            refresh_token: '',
+            token_expires_at: 0,
+            plan: 'free',
+          });
         }
         // customers/data_request acknowledged with 200 OK
         return sendJson(res, 200, { ok: true, topic });
@@ -385,7 +393,7 @@ export function createAppServer(config = {}) {
         const payload = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {};
         const shopDomain = payload.myshopify_domain || payload.domain || payload.shop_domain || '';
         if (shopDomain) {
-          updateShopSettings(db, shopDomain, {
+          await updateShopSettings(db, shopDomain, {
             access_token: '',
             refresh_token: '',
             token_expires_at: 0,
@@ -407,8 +415,8 @@ export function createAppServer(config = {}) {
 // Run directly when invoked via `node src/server.js`
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.PORT || 3000);
-  const { server } = createAppServer();
+  const { server, db } = await createAppServer();
   server.listen(port, () => {
-    console.log(`VatGuard Shopify App running on http://localhost:${port}`);
+    console.log(`VatGuard Shopify App running on http://localhost:${port} (db: ${db.backend})`);
   });
 }

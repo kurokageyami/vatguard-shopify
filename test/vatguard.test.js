@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { parseVatId, isReverseChargeEligible, validateVatWithVies } from '../src/vies.js';
 import {
   initDatabase,
+  createTursoAdapter,
   getOrCreateShop,
   updateShopSettings,
   canPerformCheck,
@@ -56,14 +57,14 @@ test('validateVatWithVies works in mock mode for valid cross-border, domestic, a
   assert.equal(invalid.reverseChargeEligible, false);
 });
 
-test('SQLite enforces Free plan monthly limit, Pro unlimited, and safe CSV export', () => {
-  const db = initDatabase(':memory:');
+test('SQLite enforces Free plan monthly limit, Pro unlimited, and safe CSV export', async () => {
+  const db = await initDatabase(':memory:');
   const shop = 'test-shop.myshopify.com';
-  getOrCreateShop(db, shop);
+  await getOrCreateShop(db, shop);
 
   for (let i = 0; i < FREE_MONTHLY_LIMIT; i++) {
-    assert.equal(canPerformCheck(db, shop).allowed, true);
-    recordVatCheck(db, shop, {
+    assert.equal((await canPerformCheck(db, shop)).allowed, true);
+    await recordVatCheck(db, shop, {
       vatId: `NL12345678${i}B01`,
       countryCode: 'NL',
       valid: true,
@@ -74,16 +75,59 @@ test('SQLite enforces Free plan monthly limit, Pro unlimited, and safe CSV expor
     });
   }
 
-  assert.equal(canPerformCheck(db, shop).allowed, false);
+  assert.equal((await canPerformCheck(db, shop)).allowed, false);
 
   // Upgrade to Pro unlocks unlimited checks
-  updateShopSettings(db, shop, { plan: 'pro' });
-  assert.equal(canPerformCheck(db, shop).allowed, true);
+  await updateShopSettings(db, shop, { plan: 'pro' });
+  assert.equal((await canPerformCheck(db, shop)).allowed, true);
 
-  const csv = exportVatChecksCsv(db, shop);
+  const csv = await exportVatChecksCsv(db, shop);
   assert.ok(csv.includes('VIES Consultation Number'));
   assert.ok(csv.includes("'=CMD|calc")); // Formula injection neutralized
   db.close();
+});
+
+test('Turso Hrana v2 HTTP adapter encodes params and decodes rows', async () => {
+  let capturedUrl = '';
+  let capturedAuth = '';
+  let capturedBody = null;
+
+  const adapter = createTursoAdapter({
+    url: 'libsql://vatguard-demo.turso.io',
+    authToken: 'tok_secret_123',
+    fetchImpl: async (url, opts) => {
+      capturedUrl = url;
+      capturedAuth = opts.headers.Authorization;
+      capturedBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        async json() {
+          return {
+            results: [
+              {
+                type: 'ok',
+                response: {
+                  result: {
+                    cols: [{ name: 'shop' }, { name: 'token_expires_at' }],
+                    rows: [[{ type: 'text', value: 'demo.myshopify.com' }, { type: 'integer', value: '1796841072' }]],
+                    affected_row_count: 1,
+                    last_insert_rowid: '7',
+                  },
+                },
+              },
+            ],
+          };
+        },
+      };
+    },
+  });
+
+  const row = await adapter.get('SELECT shop, token_expires_at FROM shops WHERE shop = ?', ['demo.myshopify.com']);
+  assert.equal(capturedUrl, 'https://vatguard-demo.turso.io/v2/pipeline');
+  assert.equal(capturedAuth, 'Bearer tok_secret_123');
+  assert.deepEqual(capturedBody.requests[0].stmt.args, [{ type: 'text', value: 'demo.myshopify.com' }]);
+  assert.equal(row.shop, 'demo.myshopify.com');
+  assert.equal(row.token_expires_at, 1796841072);
 });
 
 test('Shopify OAuth, App Proxy, and Webhook HMAC verification', () => {
@@ -119,7 +163,7 @@ test('Shopify OAuth, App Proxy, and Webhook HMAC verification', () => {
 
 test('End-to-end HTTP server: dashboard, validate, CSV export, and GDPR shop/redact', async () => {
   const secret = 'shpss_e2e_secret';
-  const { server, db } = createAppServer({
+  const { server, db } = await createAppServer({
     dbPath: ':memory:',
     viesMode: 'mock',
     apiKey: 'test_api_key',
@@ -195,7 +239,7 @@ test('End-to-end HTTP server: dashboard, validate, CSV export, and GDPR shop/red
     assert.equal(oauthRes.headers.get('location'), `/auth?shop=${encodeURIComponent(oauthShop)}`);
 
     // app/uninstalled webhook clears access_token and resets plan to free
-    updateShopSettings(db, 'berlin-shop.myshopify.com', { access_token: 'shpat_test', plan: 'pro' });
+    await updateShopSettings(db, 'berlin-shop.myshopify.com', { access_token: 'shpat_test', plan: 'pro' });
     const uninstPayload = Buffer.from(JSON.stringify({ myshopify_domain: 'berlin-shop.myshopify.com' }), 'utf8');
     const uninstHmac = crypto.createHmac('sha256', secret).update(uninstPayload).digest('base64');
     const uninstRes = await fetch(`${base}/webhooks/app-uninstalled`, {
@@ -208,7 +252,7 @@ test('End-to-end HTTP server: dashboard, validate, CSV export, and GDPR shop/red
       body: uninstPayload,
     });
     assert.equal(uninstRes.status, 200);
-    const shopAfterUninstall = getOrCreateShop(db, 'berlin-shop.myshopify.com');
+    const shopAfterUninstall = await getOrCreateShop(db, 'berlin-shop.myshopify.com');
     assert.equal(shopAfterUninstall.access_token, '');
     assert.equal(shopAfterUninstall.plan, 'free');
   } finally {

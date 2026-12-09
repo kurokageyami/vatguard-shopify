@@ -5,14 +5,149 @@ import { DatabaseSync } from 'node:sqlite';
 export const FREE_MONTHLY_LIMIT = 10;
 export const PRO_PRICE_USD = 14.99;
 
-export function initDatabase(dbPath = process.env.DB_PATH || './data/vatguard.sqlite') {
+function encodeTursoArg(value) {
+  if (value === null || value === undefined) {
+    return { type: 'null' };
+  }
+  if (typeof value === 'number') {
+    if (Number.isInteger(value)) {
+      return { type: 'integer', value: String(value) };
+    }
+    return { type: 'float', value };
+  }
+  return { type: 'text', value: String(value) };
+}
+
+function decodeTursoCell(cell) {
+  if (!cell || cell.type === 'null') return null;
+  if (cell.type === 'integer' || cell.type === 'float') return Number(cell.value);
+  return String(cell.value ?? '');
+}
+
+/**
+ * Lightweight zero-dependency Turso (libSQL) adapter using Hrana v2 HTTP pipeline API.
+ */
+export function createTursoAdapter({ url, authToken, fetchImpl = fetch }) {
+  const endpoint = `${String(url).trim().replace(/^libsql:\/\//i, 'https://').replace(/\/$/, '')}/v2/pipeline`;
+
+  async function execute(sql, params = []) {
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        requests: [
+          {
+            type: 'execute',
+            stmt: {
+              sql,
+              args: params.map(encodeTursoArg),
+            },
+          },
+          { type: 'close' },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Turso HTTP error (${res.status}): ${text.slice(0, 300)}`);
+    }
+
+    const data = await res.json();
+    const first = data?.results?.[0];
+    if (!first || first.type === 'error') {
+      throw new Error(`Turso SQL error: ${first?.error?.message || 'Unknown error'}`);
+    }
+    return first.response?.result || {};
+  }
+
+  function mapRows(result) {
+    const cols = result.cols || [];
+    const rows = result.rows || [];
+    return rows.map((row) => {
+      const obj = {};
+      for (let i = 0; i < cols.length; i += 1) {
+        obj[cols[i].name] = decodeTursoCell(row[i]);
+      }
+      return obj;
+    });
+  }
+
+  return {
+    backend: 'turso',
+    async get(sql, params = []) {
+      const result = await execute(sql, params);
+      return mapRows(result)[0];
+    },
+    async all(sql, params = []) {
+      const result = await execute(sql, params);
+      return mapRows(result);
+    },
+    async run(sql, params = []) {
+      const result = await execute(sql, params);
+      return {
+        changes: Number(result.affected_row_count || 0),
+        lastInsertRowid: Number(result.last_insert_rowid || 0),
+      };
+    },
+    async exec(sql) {
+      const statements = sql
+        .split(';')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const stmt of statements) {
+        await execute(stmt);
+      }
+    },
+    close() {},
+  };
+}
+
+function createSqliteAdapter(dbPath) {
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('PRAGMA journal_mode = WAL;');
 
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL;');
-  db.exec(`
+  return {
+    backend: 'sqlite',
+    async get(sql, params = []) {
+      return raw.prepare(sql).get(...params);
+    },
+    async all(sql, params = []) {
+      return raw.prepare(sql).all(...params);
+    },
+    async run(sql, params = []) {
+      const info = raw.prepare(sql).run(...params);
+      return {
+        changes: Number(info.changes || 0),
+        lastInsertRowid: Number(info.lastInsertRowid || 0),
+      };
+    },
+    async exec(sql) {
+      raw.exec(sql);
+    },
+    close() {
+      raw.close();
+    },
+  };
+}
+
+export async function initDatabase(options = {}) {
+  const opts = typeof options === 'string' ? { dbPath: options } : options || {};
+  const tursoUrl = opts.tursoUrl ?? process.env.TURSO_DATABASE_URL ?? '';
+  const tursoAuthToken = opts.tursoAuthToken ?? process.env.TURSO_AUTH_TOKEN ?? '';
+
+  const db =
+    tursoUrl && tursoAuthToken && opts.dbPath !== ':memory:'
+      ? createTursoAdapter({ url: tursoUrl, authToken: tursoAuthToken })
+      : createSqliteAdapter(opts.dbPath || process.env.DB_PATH || './data/vatguard.sqlite');
+
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS shops (
       shop TEXT PRIMARY KEY,
       access_token TEXT NOT NULL DEFAULT '',
@@ -48,30 +183,30 @@ export function initDatabase(dbPath = process.env.DB_PATH || './data/vatguard.sq
       ON vat_checks (shop, created_at DESC);
   `);
 
-  // Safe schema migration for existing SQLite databases
-  const cols = db.prepare('PRAGMA table_info(shops)').all().map((c) => c.name);
+  // Safe schema migration for existing SQLite/Turso databases
+  const cols = (await db.all('PRAGMA table_info(shops)')).map((c) => c.name);
   if (!cols.includes('refresh_token')) {
-    db.exec("ALTER TABLE shops ADD COLUMN refresh_token TEXT NOT NULL DEFAULT '';");
+    await db.exec("ALTER TABLE shops ADD COLUMN refresh_token TEXT NOT NULL DEFAULT '';");
   }
   if (!cols.includes('token_expires_at')) {
-    db.exec('ALTER TABLE shops ADD COLUMN token_expires_at INTEGER NOT NULL DEFAULT 0;');
+    await db.exec('ALTER TABLE shops ADD COLUMN token_expires_at INTEGER NOT NULL DEFAULT 0;');
   }
 
   return db;
 }
 
-export function getOrCreateShop(db, shopDomain) {
+export async function getOrCreateShop(db, shopDomain) {
   const normalized = String(shopDomain || '').trim().toLowerCase();
-  let row = db.prepare('SELECT * FROM shops WHERE shop = ?').get(normalized);
+  let row = await db.get('SELECT * FROM shops WHERE shop = ?', [normalized]);
   if (!row) {
-    db.prepare('INSERT INTO shops (shop) VALUES (?)').run(normalized);
-    row = db.prepare('SELECT * FROM shops WHERE shop = ?').get(normalized);
+    await db.run('INSERT OR IGNORE INTO shops (shop) VALUES (?)', [normalized]);
+    row = await db.get('SELECT * FROM shops WHERE shop = ?', [normalized]);
   }
   return row;
 }
 
-export function updateShopSettings(db, shopDomain, updates) {
-  const shop = getOrCreateShop(db, shopDomain);
+export async function updateShopSettings(db, shopDomain, updates) {
+  const shop = await getOrCreateShop(db, shopDomain);
   const next = {
     access_token: updates.access_token ?? shop.access_token,
     refresh_token: updates.refresh_token ?? shop.refresh_token ?? '',
@@ -92,7 +227,8 @@ export function updateShopSettings(db, shopDomain, updates) {
     widget_placeholder: String(updates.widget_placeholder ?? shop.widget_placeholder).trim().slice(0, 80),
   };
 
-  db.prepare(`
+  await db.run(
+    `
     UPDATE shops
     SET access_token = ?,
         refresh_token = ?,
@@ -105,37 +241,40 @@ export function updateShopSettings(db, shopDomain, updates) {
         widget_placeholder = ?,
         updated_at = datetime('now')
     WHERE shop = ?
-  `).run(
-    next.access_token,
-    next.refresh_token,
-    next.token_expires_at,
-    next.store_country,
-    next.requester_vat_id,
-    next.plan,
-    next.auto_tax_exempt,
-    next.widget_heading,
-    next.widget_placeholder,
-    shop.shop
+  `,
+    [
+      next.access_token,
+      next.refresh_token,
+      next.token_expires_at,
+      next.store_country,
+      next.requester_vat_id,
+      next.plan,
+      next.auto_tax_exempt,
+      next.widget_heading,
+      next.widget_placeholder,
+      shop.shop,
+    ]
   );
 
   return getOrCreateShop(db, shop.shop);
 }
 
-export function getMonthlyUsage(db, shopDomain) {
-  const row = db
-    .prepare(`
+export async function getMonthlyUsage(db, shopDomain) {
+  const row = await db.get(
+    `
       SELECT COUNT(*) AS count
       FROM vat_checks
       WHERE shop = ?
         AND strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now')
-    `)
-    .get(String(shopDomain || '').trim().toLowerCase());
+    `,
+    [String(shopDomain || '').trim().toLowerCase()]
+  );
   return Number(row?.count || 0);
 }
 
-export function canPerformCheck(db, shopDomain) {
-  const shop = getOrCreateShop(db, shopDomain);
-  const used = getMonthlyUsage(db, shop.shop);
+export async function canPerformCheck(db, shopDomain) {
+  const shop = await getOrCreateShop(db, shopDomain);
+  const used = await getMonthlyUsage(db, shop.shop);
   if (shop.plan === 'pro') {
     return { allowed: true, used, limit: null, plan: 'pro' };
   }
@@ -147,44 +286,46 @@ export function canPerformCheck(db, shopDomain) {
   };
 }
 
-export function recordVatCheck(db, shopDomain, check) {
+export async function recordVatCheck(db, shopDomain, check) {
   const shop = String(shopDomain || '').trim().toLowerCase();
-  const stmt = db.prepare(`
+  const info = await db.run(
+    `
     INSERT INTO vat_checks (
       shop, vat_id, country_code, is_valid, reverse_charge_eligible,
       company_name, company_address, consultation_number,
       customer_email, order_id, source
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const info = stmt.run(
-    shop,
-    String(check.vatId || ''),
-    String(check.countryCode || ''),
-    check.valid ? 1 : 0,
-    check.reverseChargeEligible ? 1 : 0,
-    String(check.companyName || ''),
-    String(check.companyAddress || ''),
-    String(check.consultationNumber || ''),
-    String(check.customerEmail || ''),
-    String(check.orderId || ''),
-    String(check.source || 'vies_live')
+  `,
+    [
+      shop,
+      String(check.vatId || ''),
+      String(check.countryCode || ''),
+      check.valid ? 1 : 0,
+      check.reverseChargeEligible ? 1 : 0,
+      String(check.companyName || ''),
+      String(check.companyAddress || ''),
+      String(check.consultationNumber || ''),
+      String(check.customerEmail || ''),
+      String(check.orderId || ''),
+      String(check.source || 'vies_live'),
+    ]
   );
 
-  return db.prepare('SELECT * FROM vat_checks WHERE id = ?').get(info.lastInsertRowid);
+  return db.get('SELECT * FROM vat_checks WHERE id = ?', [info.lastInsertRowid]);
 }
 
-export function listVatChecks(db, shopDomain, limit = 100) {
+export async function listVatChecks(db, shopDomain, limit = 100) {
   const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 1000);
-  return db
-    .prepare(`
+  return db.all(
+    `
       SELECT *
       FROM vat_checks
       WHERE shop = ?
       ORDER BY id DESC
       LIMIT ?
-    `)
-    .all(String(shopDomain || '').trim().toLowerCase(), safeLimit);
+    `,
+    [String(shopDomain || '').trim().toLowerCase(), safeLimit]
+  );
 }
 
 /**
@@ -204,8 +345,8 @@ function csvCell(value) {
 /**
  * Exports all VAT audit records for a shop in accountant-friendly CSV format (UTF-8 BOM for Excel/Steuerberater).
  */
-export function exportVatChecksCsv(db, shopDomain) {
-  const rows = listVatChecks(db, shopDomain, 1000);
+export async function exportVatChecksCsv(db, shopDomain) {
+  const rows = await listVatChecks(db, shopDomain, 1000);
   const headers = [
     'ID',
     'Date (UTC)',
@@ -246,20 +387,21 @@ export function exportVatChecksCsv(db, shopDomain) {
   return `\uFEFF${lines.join('\r\n')}\r\n`;
 }
 
-export function redactCustomerData(db, shopDomain, customerEmail) {
+export async function redactCustomerData(db, shopDomain, customerEmail) {
   if (!customerEmail) return 0;
-  const info = db
-    .prepare(`
+  const info = await db.run(
+    `
       UPDATE vat_checks
       SET customer_email = '[redacted]'
       WHERE shop = ? AND lower(customer_email) = lower(?)
-    `)
-    .run(String(shopDomain || '').trim().toLowerCase(), String(customerEmail).trim());
+    `,
+    [String(shopDomain || '').trim().toLowerCase(), String(customerEmail).trim()]
+  );
   return info.changes;
 }
 
-export function redactShopData(db, shopDomain) {
+export async function redactShopData(db, shopDomain) {
   const shop = String(shopDomain || '').trim().toLowerCase();
-  db.prepare('DELETE FROM vat_checks WHERE shop = ?').run(shop);
-  db.prepare('DELETE FROM shops WHERE shop = ?').run(shop);
+  await db.run('DELETE FROM vat_checks WHERE shop = ?', [shop]);
+  await db.run('DELETE FROM shops WHERE shop = ?', [shop]);
 }
