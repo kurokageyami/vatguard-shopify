@@ -4,6 +4,7 @@ WORKDIR /app
 
 COPY package.json ./
 COPY src ./src
+COPY extensions ./extensions
 
 RUN mkdir -p /data
 

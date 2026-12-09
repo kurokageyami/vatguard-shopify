@@ -1,5 +1,8 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   initDatabase,
   getOrCreateShop,
@@ -25,6 +28,136 @@ import {
   applyCustomerTaxExempt,
 } from './shopify.js';
 import { renderDashboardHtml, renderPrivacyHtml } from './dashboard.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXT_ASSETS_DIR = path.resolve(__dirname, '../extensions/vat-cart-widget/assets');
+
+function renderWidgetPreviewHtml(shopDomain) {
+  const safeShop = String(shopDomain || 'vatguard-test.myshopify.com').replace(/[^a-z0-9.-]/gi, '');
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VatGuard — Storefront Cart Widget Preview (DE / EN / FR / NL)</title>
+  <link rel="stylesheet" href="/assets/vatguard.css" />
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f3f4f6; color: #111827; padding: 32px 16px; }
+    .shell { max-width: 960px; margin: 0 auto; display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 24px; align-items: start; }
+    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 16px; padding: 24px; box-shadow: 0 4px 16px rgba(0,0,0,0.04); }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .sub { color: #6b7280; font-size: 13px; margin: 0 0 18px; }
+    .item { display: flex; justify-content: space-between; align-items: center; padding: 14px 0; border-bottom: 1px solid #f1f5f9; font-size: 14px; }
+    .item strong { display: block; font-size: 15px; }
+    .item small { color: #6b7280; }
+    .totals { margin-top: 16px; font-size: 14px; }
+    .totals .row { display: flex; justify-content: space-between; padding: 6px 0; }
+    .totals .grand { font-size: 17px; font-weight: 700; border-top: 1px solid #e5e7eb; padding-top: 10px; margin-top: 6px; }
+    .checkout-btn { width: 100%; margin-top: 16px; padding: 13px; border: none; border-radius: 10px; background: #111827; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
+    .lang-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+    .lang-btn { padding: 6px 12px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .lang-btn.active { background: #008060; color: #fff; border-color: #008060; }
+    @media (max-width: 780px) { .shell { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="card">
+      <h1>Your Cart — B2B Wholesale Order</h1>
+      <p class="sub">Storefront Theme App Extension Preview (${safeShop})</p>
+      <div class="item">
+        <div><strong>Espresso Machine Pro X2 (Commercial)</strong><small>SKU: ESP-PRO-X2 · Qty 2</small></div>
+        <div>€1,800.00</div>
+      </div>
+      <div class="item">
+        <div><strong>Stainless Steel Milk Pitcher Set (12x)</strong><small>SKU: PITCH-12 · Qty 1</small></div>
+        <div>€200.00</div>
+      </div>
+
+      <div class="lang-bar" role="group" aria-label="Language Preset">
+        <button class="lang-btn active" data-set-lang="de">DE (Deutsch)</button>
+        <button class="lang-btn" data-set-lang="en">EN (English)</button>
+        <button class="lang-btn" data-set-lang="fr">FR (Français)</button>
+        <button class="lang-btn" data-set-lang="nl">NL (Nederlands)</button>
+      </div>
+
+      <div
+        id="preview-widget"
+        class="vatguard-box"
+        style="--vg-accent: #008060;"
+        data-vatguard-widget
+        data-lang="de"
+        data-preview="true"
+        data-proxy-url="/api/validate"
+      >
+        <div class="vatguard-header">
+          <label class="vatguard-label" id="vg-label" for="vatguard-input-preview">
+            EU-Geschäftskunde? USt-IdNr. eingeben (0 % Reverse Charge)
+          </label>
+          <span class="vatguard-badge" data-vatguard-badge hidden>EU VIES</span>
+        </div>
+        <div class="vatguard-row">
+          <input
+            id="vatguard-input-preview"
+            class="vatguard-input"
+            type="text"
+            placeholder="z. B. DE123456789 oder NL820646660B01"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" class="vatguard-btn" id="vg-btn" data-vatguard-submit>
+            USt-IdNr. prüfen
+          </button>
+        </div>
+        <p class="vatguard-hint" id="vg-hint">Sofortige Live-Prüfung über das offizielle EU-VIES-System.</p>
+        <div class="vatguard-status" data-vatguard-status aria-live="polite"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h1>Order Summary</h1>
+      <p class="sub">Automatic EU Reverse Charge calculation</p>
+      <div class="totals">
+        <div class="row"><span>Subtotal (Net)</span><span>€2,000.00</span></div>
+        <div class="row"><span>EU VAT (19% DE)</span><span id="vat-line">€380.00</span></div>
+        <div class="row grand"><span>Total</span><span id="total-line">€2,380.00</span></div>
+      </div>
+      <button class="checkout-btn" type="button">Proceed to Checkout</button>
+    </div>
+  </div>
+
+  <script src="/assets/vatguard.js"></script>
+  <script>
+    const PRESETS = {
+      de: { label: 'EU-Geschäftskunde? USt-IdNr. eingeben (0 % Reverse Charge)', placeholder: 'z. B. DE123456789 oder NL820646660B01', btn: 'USt-IdNr. prüfen', hint: 'Sofortige Live-Prüfung über das offizielle EU-VIES-System.' },
+      en: { label: 'EU Business Customer? Enter VAT ID (0% Reverse Charge)', placeholder: 'e.g. NL820646660B01 or DE123456789', btn: 'Verify VAT', hint: 'Instant live verification via the official EU VIES database.' },
+      fr: { label: 'Client B2B UE ? Saisissez votre n° de TVA (Autoliquidation 0 %)', placeholder: 'ex. FR12345678901 ou DE123456789', btn: 'Vérifier la TVA', hint: 'Vérification en direct via la base officielle VIES de l’UE.' },
+      nl: { label: 'EU Zakelijke klant? Vul uw btw-nummer in (0% btw verlegd)', placeholder: 'bijv. NL820646660B01 of DE123456789', btn: 'Btw controleren', hint: 'Directe live-controle via het officiële EU VIES-systeem.' },
+    };
+    const widget = document.getElementById('preview-widget');
+    document.querySelectorAll('[data-set-lang]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const lang = btn.getAttribute('data-set-lang');
+        const p = PRESETS[lang];
+        widget.setAttribute('data-lang', lang);
+        document.getElementById('vg-label').textContent = p.label;
+        document.getElementById('vatguard-input-preview').placeholder = p.placeholder;
+        document.getElementById('vg-btn').textContent = p.btn;
+        document.getElementById('vg-hint').textContent = p.hint;
+        document.querySelectorAll('[data-set-lang]').forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    });
+    const observer = new MutationObserver(() => {
+      const badge = widget.querySelector('[data-vatguard-badge]');
+      const isExempt = badge && !badge.hidden && badge.textContent.includes('0');
+      document.getElementById('vat-line').textContent = isExempt ? '€0.00 (0% Reverse Charge)' : '€380.00';
+      document.getElementById('total-line').textContent = isExempt ? '€2,000.00' : '€2,380.00';
+    });
+    observer.observe(widget, { subtree: true, attributes: true, childList: true });
+  </script>
+</body>
+</html>`;
+}
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
@@ -186,6 +319,25 @@ export async function createAppServer(config = {}) {
       // Mandatory Privacy Policy page for Shopify App Store
       if (method === 'GET' && pathname === '/privacy') {
         return sendHtml(res, 200, renderPrivacyHtml());
+      }
+
+      // Live Storefront Cart Widget Preview (DE / EN / FR / NL)
+      if (method === 'GET' && pathname === '/widget-preview') {
+        const shopParam = url.searchParams.get('shop') || defaultDemoShop;
+        return sendHtml(res, 200, renderWidgetPreviewHtml(shopParam));
+      }
+
+      if (method === 'GET' && (pathname === '/assets/vatguard.css' || pathname === '/assets/vatguard.js')) {
+        const file = path.basename(pathname);
+        const content = fs.readFileSync(path.join(EXT_ASSETS_DIR, file), 'utf8');
+        const contentType = file.endsWith('.css')
+          ? 'text/css; charset=utf-8'
+          : 'application/javascript; charset=utf-8';
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Length': Buffer.byteLength(content),
+        });
+        return res.end(content);
       }
 
       // Admin Dashboard

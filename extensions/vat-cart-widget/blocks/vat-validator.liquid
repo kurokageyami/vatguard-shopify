@@ -1,21 +1,70 @@
 {% comment %}
   VatGuard — EU VAT ID Cart Validator Block (Shopify Theme App Extension)
-  Validates EU VAT IDs live via /apps/vatguard/validate and stores verified
+  Supports DE / EN / FR / NL presets (or automatic store locale detection),
+  validates EU VAT IDs live via /apps/vatguard/validate, and stores verified
   VIES consultation proof directly in Shopify Cart Attributes.
 {% endcomment %}
 
 {{ 'vatguard.css' | asset_url | stylesheet_tag }}
 
+{%- assign lang_setting = block.settings.language | default: 'auto' -%}
+{%- if lang_setting == 'auto' -%}
+  {%- assign locale_prefix = request.locale.iso_code | slice: 0, 2 | downcase -%}
+  {%- if locale_prefix == 'de' or locale_prefix == 'fr' or locale_prefix == 'nl' -%}
+    {%- assign resolved_lang = locale_prefix -%}
+  {%- else -%}
+    {%- assign resolved_lang = 'en' -%}
+  {%- endif -%}
+{%- else -%}
+  {%- assign resolved_lang = lang_setting -%}
+{%- endif -%}
+
+{%- case resolved_lang -%}
+  {%- when 'de' -%}
+    {%- assign default_heading = 'EU-Geschäftskunde? USt-IdNr. eingeben (0 % Reverse Charge)' -%}
+    {%- assign default_placeholder = 'z. B. DE123456789 oder NL820646660B01' -%}
+    {%- assign default_button = 'USt-IdNr. prüfen' -%}
+    {%- assign default_hint = 'Sofortige Live-Prüfung über das offizielle EU-VIES-System.' -%}
+  {%- when 'fr' -%}
+    {%- assign default_heading = 'Client B2B UE ? Saisissez votre n° de TVA (Autoliquidation 0 %)' -%}
+    {%- assign default_placeholder = 'ex. FR12345678901 ou DE123456789' -%}
+    {%- assign default_button = 'Vérifier la TVA' -%}
+    {%- assign default_hint = 'Vérification en direct via la base officielle VIES de l’UE.' -%}
+  {%- when 'nl' -%}
+    {%- assign default_heading = 'EU Zakelijke klant? Vul uw btw-nummer in (0% btw verlegd)' -%}
+    {%- assign default_placeholder = 'bijv. NL820646660B01 of DE123456789' -%}
+    {%- assign default_button = 'Btw controleren' -%}
+    {%- assign default_hint = 'Directe live-controle via het officiële EU VIES-systeem.' -%}
+  {%- else -%}
+    {%- assign default_heading = 'EU Business Customer? Enter VAT ID (0% Reverse Charge)' -%}
+    {%- assign default_placeholder = 'e.g. NL820646660B01 or DE123456789' -%}
+    {%- assign default_button = 'Verify VAT' -%}
+    {%- assign default_hint = 'Instant live verification via the official EU VIES database.' -%}
+{%- endcase -%}
+
+{%- assign heading_text = block.settings.heading | strip -%}
+{%- if heading_text == blank -%}{%- assign heading_text = default_heading -%}{%- endif -%}
+{%- assign placeholder_text = block.settings.placeholder | strip -%}
+{%- if placeholder_text == blank -%}{%- assign placeholder_text = default_placeholder -%}{%- endif -%}
+{%- assign button_text = block.settings.button_label | strip -%}
+{%- if button_text == blank -%}{%- assign button_text = default_button -%}{%- endif -%}
+
 <div
   class="vatguard-box"
+  style="--vg-accent: {{ block.settings.accent_color | default: '#008060' }};"
   data-vatguard-widget
+  data-lang="{{ resolved_lang }}"
   data-proxy-url="/apps/vatguard/validate"
   data-customer-id="{{ customer.id | default: '' }}"
   data-customer-email="{{ customer.email | default: '' }}"
 >
-  <label class="vatguard-label" for="vatguard-input-{{ block.id }}">
-    {{ block.settings.heading }}
-  </label>
+  <div class="vatguard-header">
+    <label class="vatguard-label" for="vatguard-input-{{ block.id }}">
+      {{ heading_text }}
+    </label>
+    <span class="vatguard-badge" data-vatguard-badge hidden>EU VIES</span>
+  </div>
+
   <div class="vatguard-row">
     <input
       id="vatguard-input-{{ block.id }}"
@@ -23,14 +72,21 @@
       type="text"
       name="attributes[EU VAT ID]"
       value="{{ cart.attributes['EU VAT ID'] | escape }}"
-      placeholder="{{ block.settings.placeholder }}"
+      placeholder="{{ placeholder_text }}"
       autocomplete="off"
+      spellcheck="false"
     />
     <button type="button" class="vatguard-btn" data-vatguard-submit>
-      {{ block.settings.button_label }}
+      {{ button_text }}
     </button>
   </div>
-  <p class="vatguard-status" data-vatguard-status aria-live="polite"></p>
+
+  <p class="vatguard-hint">{{ default_hint }}</p>
+  <div class="vatguard-status" data-vatguard-status aria-live="polite">
+    {%- if cart.attributes['VIES Validated'] == 'YES' and cart.attributes['EU VAT ID'] != blank -%}
+      <span class="vatguard-status--ok">✓ {{ cart.attributes['EU VAT ID'] | escape }} ({{ cart.attributes['EU Reverse Charge'] | escape }})</span>
+    {%- endif -%}
+  </div>
 </div>
 
 <script src="{{ 'vatguard.js' | asset_url }}" defer></script>
@@ -41,22 +97,41 @@
   "target": "section",
   "settings": [
     {
+      "type": "select",
+      "id": "language",
+      "label": "Language preset",
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "Auto (Match store locale: DE/EN/FR/NL)" },
+        { "value": "de", "label": "Deutsch (DE)" },
+        { "value": "en", "label": "English (EN)" },
+        { "value": "fr", "label": "Français (FR)" },
+        { "value": "nl", "label": "Nederlands (NL)" }
+      ]
+    },
+    {
+      "type": "color",
+      "id": "accent_color",
+      "label": "Button accent color",
+      "default": "#008060"
+    },
+    {
       "type": "text",
       "id": "heading",
-      "label": "Heading",
-      "default": "EU Business Customer? Enter VAT ID (Reverse Charge)"
+      "label": "Custom heading (leave blank for language preset)",
+      "default": ""
     },
     {
       "type": "text",
       "id": "placeholder",
-      "label": "Input placeholder",
-      "default": "e.g. DE123456789"
+      "label": "Custom placeholder (leave blank for language preset)",
+      "default": ""
     },
     {
       "type": "text",
       "id": "button_label",
-      "label": "Button label",
-      "default": "Verify VAT"
+      "label": "Custom button label (leave blank for language preset)",
+      "default": ""
     }
   ]
 }
