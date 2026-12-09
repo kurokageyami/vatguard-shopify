@@ -1,0 +1,218 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { parseVatId, isReverseChargeEligible, validateVatWithVies } from '../src/vies.js';
+import {
+  initDatabase,
+  getOrCreateShop,
+  updateShopSettings,
+  canPerformCheck,
+  recordVatCheck,
+  exportVatChecksCsv,
+  FREE_MONTHLY_LIMIT,
+} from '../src/db.js';
+import { verifyOAuthHmac, verifyAppProxySignature, verifyWebhookHmac } from '../src/shopify.js';
+import { createAppServer } from '../src/server.js';
+
+test('parseVatId validates and normalizes EU VAT numbers including GR -> EL', () => {
+  const de = parseVatId(' de 123-456.789 ');
+  assert.equal(de.ok, true);
+  assert.equal(de.countryCode, 'DE');
+  assert.equal(de.normalized, 'DE123456789');
+
+  const gr = parseVatId('GR123456789');
+  assert.equal(gr.ok, true);
+  assert.equal(gr.countryCode, 'EL');
+  assert.equal(gr.normalized, 'EL123456789');
+
+  const nl = parseVatId('NL123456789B01');
+  assert.equal(nl.ok, true);
+
+  const bad = parseVatId('DE12345');
+  assert.equal(bad.ok, false);
+
+  const nonEu = parseVatId('US123456789');
+  assert.equal(nonEu.ok, false);
+});
+
+test('isReverseChargeEligible distinguishes domestic vs cross-border EU B2B', () => {
+  assert.equal(isReverseChargeEligible('NL', 'DE', true), true);
+  assert.equal(isReverseChargeEligible('DE', 'DE', true), false);
+  assert.equal(isReverseChargeEligible('NL', 'DE', false), false);
+});
+
+test('validateVatWithVies works in mock mode for valid cross-border, domestic, and invalid', async () => {
+  const crossBorder = await validateVatWithVies('ATU12345678', { storeCountry: 'DE', mode: 'mock' });
+  assert.equal(crossBorder.valid, true);
+  assert.equal(crossBorder.reverseChargeEligible, true);
+  assert.ok(crossBorder.consultationNumber.startsWith('WAPI-MOCK-AT-'));
+
+  const domestic = await validateVatWithVies('DE123456789', { storeCountry: 'DE', mode: 'mock' });
+  assert.equal(domestic.valid, true);
+  assert.equal(domestic.reverseChargeEligible, false);
+
+  const invalid = await validateVatWithVies('DE123456000', { storeCountry: 'DE', mode: 'mock' });
+  assert.equal(invalid.valid, false);
+  assert.equal(invalid.reverseChargeEligible, false);
+});
+
+test('SQLite enforces Free plan monthly limit, Pro unlimited, and safe CSV export', () => {
+  const db = initDatabase(':memory:');
+  const shop = 'test-shop.myshopify.com';
+  getOrCreateShop(db, shop);
+
+  for (let i = 0; i < FREE_MONTHLY_LIMIT; i++) {
+    assert.equal(canPerformCheck(db, shop).allowed, true);
+    recordVatCheck(db, shop, {
+      vatId: `NL12345678${i}B01`,
+      countryCode: 'NL',
+      valid: true,
+      reverseChargeEligible: true,
+      companyName: i === 0 ? '=CMD|calc' : 'Acme BV',
+      consultationNumber: `WAPI-${i}`,
+      source: 'vies_mock',
+    });
+  }
+
+  assert.equal(canPerformCheck(db, shop).allowed, false);
+
+  // Upgrade to Pro unlocks unlimited checks
+  updateShopSettings(db, shop, { plan: 'pro' });
+  assert.equal(canPerformCheck(db, shop).allowed, true);
+
+  const csv = exportVatChecksCsv(db, shop);
+  assert.ok(csv.includes('VIES Consultation Number'));
+  assert.ok(csv.includes("'=CMD|calc")); // Formula injection neutralized
+  db.close();
+});
+
+test('Shopify OAuth, App Proxy, and Webhook HMAC verification', () => {
+  const secret = 'shpss_test_secret_123';
+
+  // OAuth HMAC
+  const oauthParams = new URLSearchParams({
+    code: 'abc123',
+    shop: 'demo.myshopify.com',
+    timestamp: '1700000000',
+  });
+  const oauthMsg = 'code=abc123&shop=demo.myshopify.com&timestamp=1700000000';
+  oauthParams.set('hmac', crypto.createHmac('sha256', secret).update(oauthMsg).digest('hex'));
+  assert.equal(verifyOAuthHmac(oauthParams, secret), true);
+  oauthParams.set('hmac', '0'.repeat(64));
+  assert.equal(verifyOAuthHmac(oauthParams, secret), false);
+
+  // App Proxy signature
+  const proxyParams = new URLSearchParams({
+    shop: 'demo.myshopify.com',
+    timestamp: '1700000000',
+  });
+  const proxyMsg = 'shop=demo.myshopify.comtimestamp=1700000000';
+  proxyParams.set('signature', crypto.createHmac('sha256', secret).update(proxyMsg).digest('hex'));
+  assert.equal(verifyAppProxySignature(proxyParams, secret), true);
+
+  // Webhook HMAC
+  const rawBody = Buffer.from(JSON.stringify({ shop_domain: 'demo.myshopify.com' }), 'utf8');
+  const webhookHmac = crypto.createHmac('sha256', secret).update(rawBody).digest('base64');
+  assert.equal(verifyWebhookHmac(rawBody, webhookHmac, secret), true);
+  assert.equal(verifyWebhookHmac(rawBody, 'invalid_hmac', secret), false);
+});
+
+test('End-to-end HTTP server: dashboard, validate, CSV export, and GDPR shop/redact', async () => {
+  const secret = 'shpss_e2e_secret';
+  const { server, db } = createAppServer({
+    dbPath: ':memory:',
+    viesMode: 'mock',
+    apiKey: 'test_api_key',
+    apiSecret: secret,
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Health
+    const health = await fetch(`${base}/health`).then((r) => r.json());
+    assert.equal(health.ok, true);
+
+    // Dashboard & Privacy Policy HTML
+    const dashRes = await fetch(`${base}/?shop=berlin-shop.myshopify.com`);
+    assert.equal(dashRes.status, 200);
+    const dashHtml = await dashRes.text();
+    assert.ok(dashHtml.includes('VatGuard'));
+
+    const privRes = await fetch(`${base}/privacy`);
+    assert.equal(privRes.status, 200);
+
+    // Validate cross-border EU VAT ID
+    const valRes = await fetch(`${base}/api/validate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shop: 'berlin-shop.myshopify.com', vatId: 'NL123456789B01' }),
+    });
+    assert.equal(valRes.status, 200);
+    const valData = await valRes.json();
+    assert.equal(valData.valid, true);
+    assert.equal(valData.reverseChargeEligible, true);
+
+    // CSV Export contains the check
+    const csvRes = await fetch(`${base}/api/checks.csv?shop=berlin-shop.myshopify.com`);
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.ok(csvText.includes('NL123456789B01'));
+
+    // GDPR shop/redact deletes all shop records
+    const payload = Buffer.from(JSON.stringify({ shop_domain: 'berlin-shop.myshopify.com' }), 'utf8');
+    const hmac = crypto.createHmac('sha256', secret).update(payload).digest('base64');
+    const gdprRes = await fetch(`${base}/webhooks/gdpr`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Shopify-Topic': 'shop/redact',
+        'X-Shopify-Hmac-Sha256': hmac,
+      },
+      body: payload,
+    });
+    assert.equal(gdprRes.status, 200);
+
+    const afterChecks = await fetch(`${base}/api/checks?shop=berlin-shop.myshopify.com`).then((r) => r.json());
+    assert.equal(afterChecks.checks.length, 0);
+
+    // CSP header is set for valid shop domain
+    assert.ok(
+      (dashRes.headers.get('content-security-policy') || '').includes(
+        'frame-ancestors https://berlin-shop.myshopify.com https://admin.shopify.com;'
+      )
+    );
+
+    // Auto-OAuth redirect when Shopify launches `/` with valid HMAC and no access_token
+    const oauthShop = 'new-merchant.myshopify.com';
+    const ts = '1735000000';
+    const oauthMsg = `shop=${oauthShop}&timestamp=${ts}`;
+    const oauthHmac = crypto.createHmac('sha256', secret).update(oauthMsg).digest('hex');
+    const oauthRes = await fetch(`${base}/?${oauthMsg}&hmac=${oauthHmac}`, { redirect: 'manual' });
+    assert.equal(oauthRes.status, 302);
+    assert.equal(oauthRes.headers.get('location'), `/auth?shop=${encodeURIComponent(oauthShop)}`);
+
+    // app/uninstalled webhook clears access_token and resets plan to free
+    updateShopSettings(db, 'berlin-shop.myshopify.com', { access_token: 'shpat_test', plan: 'pro' });
+    const uninstPayload = Buffer.from(JSON.stringify({ myshopify_domain: 'berlin-shop.myshopify.com' }), 'utf8');
+    const uninstHmac = crypto.createHmac('sha256', secret).update(uninstPayload).digest('base64');
+    const uninstRes = await fetch(`${base}/webhooks/app-uninstalled`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Shopify-Topic': 'app/uninstalled',
+        'X-Shopify-Hmac-Sha256': uninstHmac,
+      },
+      body: uninstPayload,
+    });
+    assert.equal(uninstRes.status, 200);
+    const shopAfterUninstall = getOrCreateShop(db, 'berlin-shop.myshopify.com');
+    assert.equal(shopAfterUninstall.access_token, '');
+    assert.equal(shopAfterUninstall.plan, 'free');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+  }
+});

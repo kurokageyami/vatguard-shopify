@@ -1,0 +1,63 @@
+{% comment %}
+  VatGuard — EU VAT ID Cart Validator Block (Shopify Theme App Extension)
+  Validates EU VAT IDs live via /apps/vatguard/validate and stores verified
+  VIES consultation proof directly in Shopify Cart Attributes.
+{% endcomment %}
+
+{{ 'vatguard.css' | asset_url | stylesheet_tag }}
+
+<div
+  class="vatguard-box"
+  data-vatguard-widget
+  data-proxy-url="/apps/vatguard/validate"
+  data-customer-id="{{ customer.id | default: '' }}"
+  data-customer-email="{{ customer.email | default: '' }}"
+>
+  <label class="vatguard-label" for="vatguard-input-{{ block.id }}">
+    {{ block.settings.heading }}
+  </label>
+  <div class="vatguard-row">
+    <input
+      id="vatguard-input-{{ block.id }}"
+      class="vatguard-input"
+      type="text"
+      name="attributes[EU VAT ID]"
+      value="{{ cart.attributes['EU VAT ID'] | escape }}"
+      placeholder="{{ block.settings.placeholder }}"
+      autocomplete="off"
+    />
+    <button type="button" class="vatguard-btn" data-vatguard-submit>
+      {{ block.settings.button_label }}
+    </button>
+  </div>
+  <p class="vatguard-status" data-vatguard-status aria-live="polite"></p>
+</div>
+
+<script src="{{ 'vatguard.js' | asset_url }}" defer></script>
+
+{% schema %}
+{
+  "name": "VatGuard EU VAT Input",
+  "target": "section",
+  "settings": [
+    {
+      "type": "text",
+      "id": "heading",
+      "label": "Heading",
+      "default": "EU Business Customer? Enter VAT ID (Reverse Charge)"
+    },
+    {
+      "type": "text",
+      "id": "placeholder",
+      "label": "Input placeholder",
+      "default": "e.g. DE123456789"
+    },
+    {
+      "type": "text",
+      "id": "button_label",
+      "label": "Button label",
+      "default": "Verify VAT"
+    }
+  ]
+}
+{% endschema %}

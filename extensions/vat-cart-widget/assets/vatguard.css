@@ -1,0 +1,59 @@
+.vatguard-box {
+  margin: 16px 0;
+  padding: 14px 16px;
+  border: 1px solid #d9dce0;
+  border-radius: 10px;
+  background: #fafafa;
+  font-family: inherit;
+}
+
+.vatguard-label {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.vatguard-row {
+  display: flex;
+  gap: 8px;
+}
+
+.vatguard-input {
+  flex: 1;
+  padding: 10px 12px;
+  border: 1px solid #c4c8cc;
+  border-radius: 6px;
+  font-size: 14px;
+  text-transform: uppercase;
+}
+
+.vatguard-btn {
+  padding: 10px 16px;
+  border: none;
+  border-radius: 6px;
+  background: #008060;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vatguard-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.vatguard-status {
+  margin: 8px 0 0;
+  font-size: 13px;
+  min-height: 18px;
+}
+
+.vatguard-status--ok {
+  color: #108043;
+}
+
+.vatguard-status--err {
+  color: #bf0711;
+}

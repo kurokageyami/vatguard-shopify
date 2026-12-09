@@ -1,0 +1,31 @@
+app = "vatguard-shopify"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "3000"
+  DB_PATH = "/data/vatguard.sqlite"
+  VIES_MODE = "live"
+  BILLING_TEST = "false"
+  SHOPIFY_SCOPES = "read_customers,write_customers,read_orders,write_orders,write_app_proxy"
+
+[mounts]
+  source = "vatguard_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+[[http_service.checks]]
+  grace_period = "10s"
+  interval = "30s"
+  method = "GET"
+  timeout = "5s"
+  path = "/health"

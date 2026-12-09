@@ -1,0 +1,24 @@
+{
+  "name": "vatguard-shopify",
+  "version": "1.0.0",
+  "description": "VatGuard: EU VAT ID Validator (VIES), B2B Reverse Charge & Tax Audit CSV Export for Shopify",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "dev": "node --env-file-if-exists=.env --watch src/server.js",
+    "test": "node --test test/vatguard.test.js"
+  },
+  "keywords": [
+    "shopify",
+    "eu-vat",
+    "vies",
+    "reverse-charge",
+    "b2b",
+    "tax-exempt"
+  ],
+  "license": "MIT"
+}
