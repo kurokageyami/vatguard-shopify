@@ -7,6 +7,7 @@ import {
   initDatabase,
   getOrCreateShop,
   updateShopSettings,
+  getMonthlyUsage,
   canPerformCheck,
   recordVatCheck,
   listVatChecks,
@@ -14,6 +15,7 @@ import {
   exportVatChecksCsv,
   redactCustomerData,
   redactShopData,
+  FREE_MONTHLY_LIMIT,
 } from './db.js';
 import { validateVatWithVies } from './vies.js';
 import {
@@ -33,6 +35,45 @@ import { buildReverseChargePdf, renderReverseChargeInvoiceHtml } from './invoice
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_ASSETS_DIR = path.resolve(__dirname, '../extensions/vat-cart-widget/assets');
+const STATIC_ASSETS = new Map([
+  [
+    '/assets/vatguard.css',
+    {
+      contentType: 'text/css; charset=utf-8',
+      body: fs.readFileSync(path.join(EXT_ASSETS_DIR, 'vatguard.css'), 'utf8'),
+    },
+  ],
+  [
+    '/assets/vatguard.js',
+    {
+      contentType: 'application/javascript; charset=utf-8',
+      body: fs.readFileSync(path.join(EXT_ASSETS_DIR, 'vatguard.js'), 'utf8'),
+    },
+  ],
+]);
+
+const BASE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+};
+
+function sanitizeShop(shop) {
+  if (!shop) return null;
+  const { access_token: _at, refresh_token: _rt, token_expires_at: _exp, ...safe } = shop;
+  return safe;
+}
+
+function buildUsageSummary(shop, used) {
+  if (shop.plan === 'pro') {
+    return { allowed: true, used, limit: null, plan: 'pro' };
+  }
+  return {
+    allowed: used < FREE_MONTHLY_LIMIT,
+    used,
+    limit: FREE_MONTHLY_LIMIT,
+    plan: 'free',
+  };
+}
 
 function renderWidgetPreviewHtml(shopDomain) {
   const safeShop = String(shopDomain || 'vatguard-test.myshopify.com').replace(/[^a-z0-9.-]/gi, '');
@@ -164,6 +205,7 @@ function renderWidgetPreviewHtml(shopDomain) {
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
+    ...BASE_SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
   });
@@ -172,6 +214,7 @@ function sendJson(res, status, data) {
 
 function sendHtml(res, status, html, extraHeaders = {}) {
   res.writeHead(status, {
+    ...BASE_SECURITY_HEADERS,
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Length': Buffer.byteLength(html),
     ...extraHeaders,
@@ -195,7 +238,13 @@ async function readRawBody(req, maxBytes = 256 * 1024) {
 async function readJsonBody(req) {
   const raw = await readRawBody(req);
   if (!raw.length) return {};
-  return JSON.parse(raw.toString('utf8'));
+  try {
+    return JSON.parse(raw.toString('utf8'));
+  } catch {
+    const err = new Error('Invalid JSON payload.');
+    err.statusCode = 400;
+    throw err;
+  }
 }
 
 export async function createAppServer(config = {}) {
@@ -372,17 +421,15 @@ export async function createAppServer(config = {}) {
         return sendHtml(res, 200, renderWidgetPreviewHtml(shopParam));
       }
 
-      if (method === 'GET' && (pathname === '/assets/vatguard.css' || pathname === '/assets/vatguard.js')) {
-        const file = path.basename(pathname);
-        const content = fs.readFileSync(path.join(EXT_ASSETS_DIR, file), 'utf8');
-        const contentType = file.endsWith('.css')
-          ? 'text/css; charset=utf-8'
-          : 'application/javascript; charset=utf-8';
+      if (method === 'GET' && STATIC_ASSETS.has(pathname)) {
+        const asset = STATIC_ASSETS.get(pathname);
         res.writeHead(200, {
-          'Content-Type': contentType,
-          'Content-Length': Buffer.byteLength(content),
+          ...BASE_SECURITY_HEADERS,
+          'Content-Type': asset.contentType,
+          'Cache-Control': 'public, max-age=3600',
+          'Content-Length': Buffer.byteLength(asset.body),
         });
-        return res.end(content);
+        return res.end(asset.body);
       }
 
       // Admin Dashboard
@@ -407,8 +454,11 @@ export async function createAppServer(config = {}) {
           return res.end();
         }
 
-        const usage = await canPerformCheck(db, shop.shop);
-        const checks = await listVatChecks(db, shop.shop, 50);
+        const [usedCount, checks] = await Promise.all([
+          getMonthlyUsage(db, shop.shop),
+          listVatChecks(db, shop.shop, 50),
+        ]);
+        const usage = buildUsageSummary(shop, usedCount);
         const billingStatus = url.searchParams.get('billing') || '';
         const extraHeaders = isValidShopDomain(shop.shop)
           ? { 'Content-Security-Policy': `frame-ancestors https://${shop.shop} https://admin.shopify.com;` }
@@ -515,12 +565,21 @@ export async function createAppServer(config = {}) {
         return sendJson(res, status, payload);
       }
 
-      // Admin API: Update Settings
+      // Admin API: Update Settings (strictly whitelisted fields; never exposes tokens)
       if (method === 'POST' && pathname === '/api/settings') {
         const body = await readJsonBody(req);
         const shopDomain = body.shop || defaultDemoShop;
-        const updated = await updateShopSettings(db, shopDomain, body);
-        return sendJson(res, 200, { ok: true, shop: updated });
+        const safeUpdates = {};
+        if (typeof body.store_country === 'string') safeUpdates.store_country = body.store_country;
+        if (typeof body.requester_vat_id === 'string') safeUpdates.requester_vat_id = body.requester_vat_id;
+        if (typeof body.seller_name === 'string') safeUpdates.seller_name = body.seller_name;
+        if (typeof body.seller_address === 'string') safeUpdates.seller_address = body.seller_address;
+        if (typeof body.widget_heading === 'string') safeUpdates.widget_heading = body.widget_heading;
+        if (typeof body.widget_placeholder === 'string') safeUpdates.widget_placeholder = body.widget_placeholder;
+        if (typeof body.auto_tax_exempt === 'boolean') safeUpdates.auto_tax_exempt = body.auto_tax_exempt;
+
+        const updated = await updateShopSettings(db, shopDomain, safeUpdates);
+        return sendJson(res, 200, { ok: true, shop: sanitizeShop(updated) });
       }
 
       // Admin API: List checks
@@ -581,9 +640,12 @@ export async function createAppServer(config = {}) {
         const body = await readJsonBody(req);
         const shop = await getOrCreateShop(db, body.shop || defaultDemoShop);
         if (!shop.access_token) {
-          // Local demo mode: activate Pro directly for testing
-          await updateShopSettings(db, shop.shop, { plan: 'pro' });
-          return sendJson(res, 200, { upgraded: true, mode: 'demo' });
+          if (!apiKey || !apiSecret) {
+            // Pure local demo mode (no Shopify credentials configured)
+            await updateShopSettings(db, shop.shop, { plan: 'pro' });
+            return sendJson(res, 200, { upgraded: true, mode: 'demo' });
+          }
+          return sendJson(res, 401, { error: 'Shop must complete Shopify OAuth before upgrading to Pro.' });
         }
         const accessToken = await getValidAccessToken(shop);
         const sub = await createProSubscription({
@@ -644,7 +706,8 @@ export async function createAppServer(config = {}) {
 
       return sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      return sendJson(res, 500, { error: err.message || 'Internal server error' });
+      const status = Number(err?.statusCode) || 500;
+      return sendJson(res, status, { error: err.message || 'Internal server error' });
     }
   });
 

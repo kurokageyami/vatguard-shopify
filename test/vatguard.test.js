@@ -341,3 +341,66 @@ test('Rate limiter returns HTTP 429 when validation threshold is exceeded', asyn
     db.close();
   }
 });
+
+test('Security hardening: settings whitelist, token redaction, billing OAuth guard, and 400 on bad JSON', async () => {
+  const { server, db } = await createAppServer({
+    dbPath: ':memory:',
+    viesMode: 'mock',
+    apiKey: 'prod_key',
+    apiSecret: 'prod_secret',
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await updateShopSettings(db, 'sec-shop.myshopify.com', {
+      access_token: 'shpat_super_secret',
+      refresh_token: 'shprt_super_secret',
+    });
+
+    // Attempt mass assignment of plan & access_token via /api/settings
+    const setRes = await fetch(`${base}/api/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shop: 'sec-shop.myshopify.com',
+        store_country: 'AT',
+        seller_name: 'Alpine GmbH',
+        plan: 'pro',
+        access_token: 'hijacked',
+      }),
+    });
+    assert.equal(setRes.status, 200);
+    assert.equal(setRes.headers.get('x-content-type-options'), 'nosniff');
+    const setData = await setRes.json();
+    assert.equal(setData.shop.store_country, 'AT');
+    assert.equal(setData.shop.seller_name, 'Alpine GmbH');
+    assert.equal(setData.shop.plan, 'free'); // Escalation blocked
+    assert.equal('access_token' in setData.shop, false); // Secret stripped from response
+    assert.equal('refresh_token' in setData.shop, false);
+
+    // Billing upgrade blocked (401) when shop has no OAuth token in production mode
+    const upgRes = await fetch(`${base}/api/billing/upgrade`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shop: 'unauthed-shop.myshopify.com' }),
+    });
+    assert.equal(upgRes.status, 401);
+
+    // Malformed JSON returns 400 instead of 500
+    const badJsonRes = await fetch(`${base}/api/validate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{bad json',
+    });
+    assert.equal(badJsonRes.status, 400);
+
+    // Static assets served from memory with Cache-Control
+    const cssRes = await fetch(`${base}/assets/vatguard.css`);
+    assert.equal(cssRes.status, 200);
+    assert.ok((cssRes.headers.get('cache-control') || '').includes('max-age=3600'));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+  }
+});
