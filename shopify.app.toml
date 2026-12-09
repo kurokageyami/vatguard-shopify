@@ -1,7 +1,7 @@
 # Shopify App Configuration for VatGuard
 name = "VatGuard: EU VAT & VIES Exempt"
 client_id = "1672a331af8ee0c9c173fff016a83287"
-application_url = "https://pts-saint-another-mortgages.trycloudflare.com"
+application_url = "https://vatguard-shopify.onrender.com"
 embedded = true
 
 [build]
@@ -12,11 +12,11 @@ scopes = "read_customers,write_customers,read_orders,write_orders,write_app_prox
 
 [auth]
 redirect_urls = [
-  "https://pts-saint-another-mortgages.trycloudflare.com/auth/callback"
+  "https://vatguard-shopify.onrender.com/auth/callback"
 ]
 
 [app_proxy]
-url = "https://pts-saint-another-mortgages.trycloudflare.com/proxy"
+url = "https://vatguard-shopify.onrender.com/proxy"
 subpath = "vatguard"
 prefix = "apps"
 
