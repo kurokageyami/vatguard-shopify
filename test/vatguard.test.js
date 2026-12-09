@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { parseVatId, isReverseChargeEligible, validateVatWithVies } from '../src/vies.js';
+import { parseVatId, isReverseChargeEligible, validateVatWithVies, clearViesCache } from '../src/vies.js';
 import {
   initDatabase,
   createTursoAdapter,
@@ -255,6 +255,71 @@ test('End-to-end HTTP server: dashboard, validate, CSV export, and GDPR shop/red
     const shopAfterUninstall = await getOrCreateShop(db, 'berlin-shop.myshopify.com');
     assert.equal(shopAfterUninstall.access_token, '');
     assert.equal(shopAfterUninstall.plan, 'free');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+  }
+});
+
+test('VIES live mode retries once on 503 and caches subsequent identical lookups', async () => {
+  clearViesCache();
+  let calls = 0;
+  const mockFetch = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return { ok: false, status: 503 };
+    }
+    return {
+      ok: true,
+      async json() {
+        return {
+          valid: true,
+          name: 'ACME NL B.V.',
+          address: 'AMSTERDAM',
+          requestIdentifier: 'WAPI-LIVE-999',
+        };
+      },
+    };
+  };
+
+  const first = await validateVatWithVies('NL820646660B01', {
+    storeCountry: 'DE',
+    mode: 'live',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(first.valid, true);
+  assert.equal(first.companyName, 'ACME NL B.V.');
+  assert.equal(calls, 2); // 1st 503 + 1 retry
+
+  const second = await validateVatWithVies('NL820646660B01', {
+    storeCountry: 'DE',
+    mode: 'live',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(second.cached, true);
+  assert.equal(calls, 2); // Served from TTL cache without hitting VIES again
+  clearViesCache();
+});
+
+test('Rate limiter returns HTTP 429 when validation threshold is exceeded', async () => {
+  const { server, db } = await createAppServer({
+    dbPath: ':memory:',
+    viesMode: 'mock',
+    rateLimitMax: 2,
+    rateLimitWindowMs: 60000,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const reqInit = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shop: 'rate-shop.myshopify.com', vatId: 'NL123456789B01' }),
+    };
+    assert.equal((await fetch(`${base}/api/validate`, reqInit)).status, 200);
+    assert.equal((await fetch(`${base}/api/validate`, reqInit)).status, 200);
+    assert.equal((await fetch(`${base}/api/validate`, reqInit)).status, 429);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     db.close();

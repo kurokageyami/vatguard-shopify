@@ -10,10 +10,16 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-export function renderDashboardHtml({ shop, usage, checks, viesMode }) {
+export function renderDashboardHtml({ shop, usage, checks, viesMode, billingStatus = '' }) {
   const isPro = shop.plan === 'pro';
   const used = usage.used;
   const pct = isPro ? 100 : Math.min(100, Math.round((used / FREE_MONTHLY_LIMIT) * 100));
+  const billingBannerHtml =
+    billingStatus === 'active'
+      ? `<div class="banner banner-ok">Pro subscription is active — unlimited EU VIES checks and CSV audit exports unlocked.</div>`
+      : billingStatus === 'declined'
+      ? `<div class="banner banner-warn">Subscription was not approved. Your store remains on the Free plan (${FREE_MONTHLY_LIMIT} checks/month).</div>`
+      : '';
 
   const countryOptions = EU_COUNTRIES.map(
     (c) =>
@@ -123,6 +129,11 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode }) {
     .muted { color: var(--muted); font-size: 12px; }
     .empty { text-align: center; color: var(--muted); padding: 24px 8px; }
     .table-wrap { overflow-x: auto; }
+    .banner { padding: 12px 16px; border-radius: 10px; font-size: 13px; font-weight: 500; margin-bottom: 16px; }
+    .banner-ok { background: var(--ok-bg); color: #0a522b; border: 1px solid #b7e4c7; }
+    .banner-warn { background: #fff8e6; color: #7a4f01; border: 1px solid #fde68a; }
+    .log-tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .search-input { max-width: 240px; padding: 6px 10px !important; font-size: 13px !important; }
     footer { margin-top: 24px; text-align: center; font-size: 12px; color: var(--muted); }
     footer a { color: var(--muted); }
   </style>
@@ -138,6 +149,7 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode }) {
         </div>
       </div>
       <div class="row">
+        <a class="btn btn-secondary" href="/widget-preview?shop=${encodeURIComponent(shop.shop)}" target="_blank" rel="noopener">Preview Cart Widget</a>
         <a class="btn btn-secondary" href="/api/checks.csv?shop=${encodeURIComponent(shop.shop)}">Export CSV (Steuerberater)</a>
         ${
           isPro
@@ -146,14 +158,15 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode }) {
         }
       </div>
     </header>
+    ${billingBannerHtml}
 
     <div class="grid">
       <section class="card">
         <h2>
           Live EU VIES Validator
-          <span class="plan-pill">${isPro ? 'Unlimited' : `${used} / ${FREE_MONTHLY_LIMIT} Free this month`}</span>
+          <span class="plan-pill" id="usagePill">${isPro ? 'Unlimited' : `${used} / ${FREE_MONTHLY_LIMIT} Free this month`}</span>
         </h2>
-        <div class="bar"><div></div></div>
+        <div class="bar"><div id="usageBar"></div></div>
         <p class="muted" style="margin:0 0 12px;">
           Test any EU VAT ID against the official European Commission VIES database. Cross-border valid IDs qualify for 0% Reverse Charge.
         </p>
@@ -194,8 +207,10 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode }) {
 
     <section class="card">
       <h2>
-        Recent VIES Audit Log
-        <span class="muted">Stored with Consultation Number for EU tax audits</span>
+        <span>Recent VIES Audit Log</span>
+        <div class="log-tools">
+          <input id="logSearch" class="search-input" type="text" placeholder="Filter VAT ID or company..." aria-label="Filter audit log" />
+        </div>
       </h2>
       <div class="table-wrap">
         <table>
@@ -221,6 +236,60 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode }) {
 
   <script>
     const SHOP = ${JSON.stringify(shop.shop)};
+    const FREE_LIMIT = ${FREE_MONTHLY_LIMIT};
+
+    function createBadge(text, cls) {
+      const span = document.createElement('span');
+      span.className = 'badge ' + cls;
+      span.textContent = text;
+      return span;
+    }
+
+    function prependAuditRow(data) {
+      const tbody = document.getElementById('checksBody');
+      const emptyRow = tbody.querySelector('.empty');
+      if (emptyRow) tbody.innerHTML = '';
+
+      const tr = document.createElement('tr');
+      const tdVat = document.createElement('td');
+      const codeVat = document.createElement('code');
+      codeVat.textContent = data.vatId || '';
+      tdVat.appendChild(codeVat);
+
+      const tdStatus = document.createElement('td');
+      tdStatus.appendChild(createBadge(data.valid ? 'Valid' : 'Invalid', data.valid ? 'badge-ok' : 'badge-err'));
+
+      const tdRule = document.createElement('td');
+      tdRule.appendChild(
+        createBadge(
+          data.reverseChargeEligible ? '0% Reverse Charge' : 'Standard VAT',
+          data.reverseChargeEligible ? 'badge-rc' : 'badge-muted'
+        )
+      );
+
+      const tdCompany = document.createElement('td');
+      tdCompany.textContent = data.companyName || '—';
+
+      const tdConsult = document.createElement('td');
+      const codeConsult = document.createElement('code');
+      codeConsult.textContent = data.consultationNumber || '—';
+      tdConsult.appendChild(codeConsult);
+
+      const tdDate = document.createElement('td');
+      tdDate.className = 'muted';
+      tdDate.textContent = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+      tr.append(tdVat, tdStatus, tdRule, tdCompany, tdConsult, tdDate);
+      tbody.prepend(tr);
+    }
+
+    document.getElementById('logSearch').addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      document.querySelectorAll('#checksBody tr').forEach((tr) => {
+        if (tr.querySelector('.empty')) return;
+        tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
+    });
 
     document.getElementById('validateForm').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -241,12 +310,34 @@ export function renderDashboardHtml({ shop, usage, checks, viesMode }) {
         box.textContent = data.error || 'Validation failed.';
         return;
       }
+
       box.className = 'result-box ' + (data.valid ? 'result-ok' : 'result-err');
-      box.innerHTML =
-        '<strong>' + (data.valid ? 'VALID' : 'INVALID') + '</strong> — ' + data.reason +
-        (data.companyName ? '<br/>Company: ' + data.companyName : '') +
-        (data.consultationNumber ? '<br/>Consultation #: <code>' + data.consultationNumber + '</code>' : '');
-      setTimeout(() => window.location.reload(), 900);
+      box.textContent = '';
+      const strong = document.createElement('strong');
+      strong.textContent = data.valid ? 'VALID' : 'INVALID';
+      box.appendChild(strong);
+      box.appendChild(document.createTextNode(' — ' + (data.reason || '')));
+      if (data.companyName) {
+        box.appendChild(document.createElement('br'));
+        box.appendChild(document.createTextNode('Company: ' + data.companyName));
+      }
+      if (data.consultationNumber) {
+        box.appendChild(document.createElement('br'));
+        box.appendChild(document.createTextNode('Consultation #: '));
+        const code = document.createElement('code');
+        code.textContent = data.consultationNumber;
+        box.appendChild(code);
+      }
+
+      if (data.formatValid && !data.viesUnavailable) {
+        prependAuditRow(data);
+      }
+      if (data.usage && data.usage.plan !== 'pro') {
+        const pill = document.getElementById('usagePill');
+        const bar = document.getElementById('usageBar');
+        if (pill) pill.textContent = data.usage.used + ' / ' + FREE_LIMIT + ' Free this month';
+        if (bar) bar.style.width = Math.min(100, Math.round((data.usage.used / FREE_LIMIT) * 100)) + '%';
+      }
     });
 
     document.getElementById('settingsForm').addEventListener('submit', async (e) => {

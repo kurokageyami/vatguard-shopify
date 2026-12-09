@@ -216,6 +216,47 @@ export async function createAppServer(config = {}) {
   const defaultDemoShop = config.defaultDemoShop || process.env.DEFAULT_DEMO_SHOP || 'demo-store.myshopify.com';
 
   const oauthStates = new Map();
+  const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+  const rateBuckets = new Map();
+  const rateLimitMax = config.rateLimitMax ?? 30;
+  const rateLimitWindowMs = config.rateLimitWindowMs ?? 60 * 1000;
+
+  function setOAuthState(shopDomain, state) {
+    const now = Date.now();
+    for (const [k, v] of oauthStates.entries()) {
+      if (now > v.expiresAt) oauthStates.delete(k);
+    }
+    oauthStates.set(shopDomain.toLowerCase(), { state, expiresAt: now + OAUTH_STATE_TTL_MS });
+  }
+
+  function consumeOAuthState(shopDomain, state) {
+    const key = shopDomain.toLowerCase();
+    const entry = oauthStates.get(key);
+    oauthStates.delete(key);
+    return Boolean(entry && entry.state === state && Date.now() <= entry.expiresAt);
+  }
+
+  function checkRateLimit(req) {
+    const ip =
+      String(req.headers['x-forwarded-for'] || '')
+        .split(',')[0]
+        .trim() ||
+      req.socket?.remoteAddress ||
+      'unknown';
+    const now = Date.now();
+    const bucket = (rateBuckets.get(ip) || []).filter((ts) => now - ts < rateLimitWindowMs);
+    if (bucket.length >= rateLimitMax) {
+      rateBuckets.set(ip, bucket);
+      return false;
+    }
+    bucket.push(now);
+    rateBuckets.set(ip, bucket);
+    if (rateBuckets.size > 2000) {
+      const oldestIp = rateBuckets.keys().next().value;
+      if (oldestIp) rateBuckets.delete(oldestIp);
+    }
+    return true;
+  }
 
   async function getValidAccessToken(shop) {
     if (!shop?.access_token) return '';
@@ -364,10 +405,16 @@ export async function createAppServer(config = {}) {
 
         const usage = await canPerformCheck(db, shop.shop);
         const checks = await listVatChecks(db, shop.shop, 50);
+        const billingStatus = url.searchParams.get('billing') || '';
         const extraHeaders = isValidShopDomain(shop.shop)
           ? { 'Content-Security-Policy': `frame-ancestors https://${shop.shop} https://admin.shopify.com;` }
           : {};
-        return sendHtml(res, 200, renderDashboardHtml({ shop, usage, checks, viesMode }), extraHeaders);
+        return sendHtml(
+          res,
+          200,
+          renderDashboardHtml({ shop, usage, checks, viesMode, billingStatus }),
+          extraHeaders
+        );
       }
 
       // Shopify OAuth start
@@ -380,7 +427,7 @@ export async function createAppServer(config = {}) {
           return sendJson(res, 500, { error: 'SHOPIFY_API_KEY / SHOPIFY_API_SECRET not configured.' });
         }
         const state = crypto.randomBytes(16).toString('hex');
-        oauthStates.set(shop.toLowerCase(), state);
+        setOAuthState(shop, state);
         const redirectUrl = buildOAuthUrl({
           shop,
           apiKey,
@@ -401,14 +448,13 @@ export async function createAppServer(config = {}) {
         if (!isValidShopDomain(shop) || !code) {
           return sendJson(res, 400, { error: 'Missing required OAuth parameters.' });
         }
-        if (oauthStates.get(shop) !== state) {
-          return sendJson(res, 403, { error: 'Invalid OAuth state.' });
+        if (!consumeOAuthState(shop, state)) {
+          return sendJson(res, 403, { error: 'Invalid or expired OAuth state.' });
         }
         if (!verifyOAuthHmac(url.searchParams, apiSecret)) {
           return sendJson(res, 403, { error: 'Invalid OAuth HMAC signature.' });
         }
 
-        oauthStates.delete(shop);
         const tokenData = await exchangeOAuthToken({ shop, code, apiKey, apiSecret });
         const tokenExpiresAt = tokenData.expires_in
           ? Math.floor(Date.now() / 1000) + Number(tokenData.expires_in)
@@ -442,6 +488,9 @@ export async function createAppServer(config = {}) {
 
       // Admin API: Validate VAT ID
       if (method === 'POST' && pathname === '/api/validate') {
+        if (!checkRateLimit(req)) {
+          return sendJson(res, 429, { error: 'Too many validation requests. Please wait a minute and try again.' });
+        }
         const body = await readJsonBody(req);
         const shopDomain = body.shop || defaultDemoShop;
         const { status, payload } = await handleValidate(shopDomain, body, false);
@@ -450,6 +499,9 @@ export async function createAppServer(config = {}) {
 
       // Storefront App Proxy: /apps/vatguard/validate -> /proxy/validate
       if (method === 'POST' && pathname === '/proxy/validate') {
+        if (!checkRateLimit(req)) {
+          return sendJson(res, 429, { error: 'Too many validation requests. Please wait a minute and try again.' });
+        }
         if (apiSecret && !verifyAppProxySignature(url.searchParams, apiSecret)) {
           return sendJson(res, 403, { error: 'Invalid Shopify App Proxy signature.' });
         }

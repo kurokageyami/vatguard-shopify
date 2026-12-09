@@ -66,6 +66,31 @@ export const EU_COUNTRIES = [
 ];
 
 const VIES_REST_URL = 'https://ec.europa.eu/taxation_customs/vies/rest-api/check-vat-number';
+const VIES_CACHE_TTL_MS = 15 * 60 * 1000;
+const VIES_CACHE_MAX = 500;
+const viesCache = new Map();
+
+export function clearViesCache() {
+  viesCache.clear();
+}
+
+function getCachedVies(key) {
+  const entry = viesCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    viesCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedVies(key, value) {
+  if (viesCache.size >= VIES_CACHE_MAX) {
+    const oldestKey = viesCache.keys().next().value;
+    if (oldestKey) viesCache.delete(oldestKey);
+  }
+  viesCache.set(key, { value, expiresAt: Date.now() + VIES_CACHE_TTL_MS });
+}
 
 /**
  * Normalizes a raw VAT ID string (strips spaces, dashes, dots, uppercases, maps GR -> EL).
@@ -135,6 +160,8 @@ export async function validateVatWithVies(rawVatId, options = {}) {
     requesterVatId = '',
     mode = process.env.VIES_MODE || 'live',
     timeoutMs = 8000,
+    useCache = true,
+    fetchImpl = fetch,
   } = options;
 
   const parsed = parseVatId(rawVatId);
@@ -181,6 +208,14 @@ export async function validateVatWithVies(rawVatId, options = {}) {
     };
   }
 
+  const cacheKey = `${String(storeCountry).toUpperCase()}|${String(requesterVatId).toUpperCase()}|${parsed.normalized}`;
+  if (useCache) {
+    const cached = getCachedVies(cacheKey);
+    if (cached) {
+      return { ...cached, cached: true };
+    }
+  }
+
   const payload = {
     countryCode: parsed.countryCode,
     vatNumber: parsed.vatNumber,
@@ -194,61 +229,80 @@ export async function validateVatWithVies(rawVatId, options = {}) {
     }
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchImpl(VIES_REST_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
 
-  try {
-    const response = await fetch(VIES_REST_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
+      if (!response.ok) {
+        const err = new Error(`VIES API returned HTTP ${response.status}`);
+        if (response.status >= 500 && attempt === 0) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+        throw err;
+      }
 
-    if (!response.ok) {
-      throw new Error(`VIES API returned HTTP ${response.status}`);
+      const data = await response.json();
+      const valid = Boolean(data.valid);
+      const reverseCharge = isReverseChargeEligible(parsed.countryCode, storeCountry, valid);
+
+      const result = {
+        valid,
+        formatValid: true,
+        reverseChargeEligible: reverseCharge,
+        vatId: parsed.normalized,
+        countryCode: parsed.countryCode,
+        vatNumber: parsed.vatNumber,
+        companyName: data.name && data.name !== '---' ? String(data.name).trim() : '',
+        companyAddress: data.address && data.address !== '---' ? String(data.address).replace(/\s+/g, ' ').trim() : '',
+        consultationNumber: data.requestIdentifier ? String(data.requestIdentifier).trim() : '',
+        reason: valid
+          ? reverseCharge
+            ? 'Valid EU VAT ID. Cross-border Reverse Charge (0% VAT) applies.'
+            : 'Valid domestic VAT ID. Local VAT applies for domestic orders.'
+          : 'VAT ID is not active in the EU VIES registry.',
+        source: 'vies_live',
+      };
+
+      if (useCache) {
+        setCachedVies(cacheKey, result);
+      }
+      return result;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+    } finally {
+      clearTimeout(timer);
     }
-
-    const data = await response.json();
-    const valid = Boolean(data.valid);
-    const reverseCharge = isReverseChargeEligible(parsed.countryCode, storeCountry, valid);
-
-    return {
-      valid,
-      formatValid: true,
-      reverseChargeEligible: reverseCharge,
-      vatId: parsed.normalized,
-      countryCode: parsed.countryCode,
-      vatNumber: parsed.vatNumber,
-      companyName: data.name && data.name !== '---' ? String(data.name).trim() : '',
-      companyAddress: data.address && data.address !== '---' ? String(data.address).replace(/\s+/g, ' ').trim() : '',
-      consultationNumber: data.requestIdentifier ? String(data.requestIdentifier).trim() : '',
-      reason: valid
-        ? reverseCharge
-          ? 'Valid EU VAT ID. Cross-border Reverse Charge (0% VAT) applies.'
-          : 'Valid domestic VAT ID. Local VAT applies for domestic orders.'
-        : 'VAT ID is not active in the EU VIES registry.',
-      source: 'vies_live',
-    };
-  } catch (err) {
-    return {
-      valid: false,
-      formatValid: true,
-      reverseChargeEligible: false,
-      vatId: parsed.normalized,
-      countryCode: parsed.countryCode,
-      vatNumber: parsed.vatNumber,
-      companyName: '',
-      companyAddress: '',
-      consultationNumber: '',
-      viesUnavailable: true,
-      reason: `EU VIES service temporarily unreachable (${err.name === 'AbortError' ? 'timeout' : err.message}). Please retry shortly.`,
-      source: 'vies_error',
-    };
-  } finally {
-    clearTimeout(timer);
   }
+
+  return {
+    valid: false,
+    formatValid: true,
+    reverseChargeEligible: false,
+    vatId: parsed.normalized,
+    countryCode: parsed.countryCode,
+    vatNumber: parsed.vatNumber,
+    companyName: '',
+    companyAddress: '',
+    consultationNumber: '',
+    viesUnavailable: true,
+    reason: `EU VIES service temporarily unreachable (${lastErr?.name === 'AbortError' ? 'timeout' : lastErr?.message || 'network error'}). Please retry shortly.`,
+    source: 'vies_error',
+  };
 }

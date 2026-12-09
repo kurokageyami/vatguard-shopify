@@ -85,6 +85,27 @@
       badge.hidden = false;
     }
 
+    let lastVerifiedData = null;
+
+    function renderVerified(data) {
+      const t = getStrings();
+      setBadge(data.reverseChargeEligible ? t.badgeReverse : t.badgeValid);
+      setStatus(
+        data.reverseChargeEligible
+          ? t.verifiedReverse(data.vatId, data.companyName)
+          : t.verifiedDomestic(data.vatId, data.companyName),
+        'ok',
+        true
+      );
+    }
+
+    const langObserver = new MutationObserver(() => {
+      if (lastVerifiedData) {
+        renderVerified(lastVerifiedData);
+      }
+    });
+    langObserver.observe(root, { attributes: true, attributeFilter: ['data-lang'] });
+
     function setStatus(text, type, showClear) {
       status.innerHTML = '';
       const span = document.createElement('span');
@@ -99,6 +120,7 @@
         clearBtn.className = 'vatguard-clear';
         clearBtn.textContent = t.remove;
         clearBtn.addEventListener('click', async () => {
+          lastVerifiedData = null;
           input.value = '';
           setBadge('');
           if (!isPreview) {
@@ -164,14 +186,8 @@
           });
         }
 
-        setBadge(data.reverseChargeEligible ? t.badgeReverse : t.badgeValid);
-        setStatus(
-          data.reverseChargeEligible
-            ? t.verifiedReverse(data.vatId, data.companyName)
-            : t.verifiedDomestic(data.vatId, data.companyName),
-          'ok',
-          true
-        );
+        lastVerifiedData = data;
+        renderVerified(data);
       } catch (_err) {
         setBadge('');
         setStatus(t.networkError, 'err', false);
